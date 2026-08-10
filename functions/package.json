@@ -1,0 +1,13 @@
+{
+  "name": "drishya-functions",
+  "description": "Cloud Functions for Drishya assistive navigation",
+  "main": "index.js",
+  "engines": {
+    "node": "22"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.2",
+    "firebase-functions": "^6.3.0"
+  },
+  "private": true
+}

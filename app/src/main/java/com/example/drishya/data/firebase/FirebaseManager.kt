@@ -33,6 +33,7 @@ import com.google.firebase.auth.PhoneAuthOptions
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.FirebaseException
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.functions.FirebaseFunctions
 
 /**
  * Data class representing a navigation event log.
@@ -53,6 +54,9 @@ class FirebaseManager(private val context: Context) {
 
     companion object {
         private const val TAG = "FirebaseManager"
+
+        /** Must match the region the accountExists function is deployed to. */
+        private const val FUNCTIONS_REGION = "us-central1"
     }
 
     // Flag representing whether Firebase is active or running in offline Mock mode
@@ -331,63 +335,83 @@ class FirebaseManager(private val context: Context) {
     /**
      * Checks if the email is already registered in Firestore.
      */
+    /**
+     * Asks the accountExists Cloud Function whether an email or phone is already taken.
+     *
+     * These checks run BEFORE anyone is signed in, so doing them client-side meant querying
+     * the users collection unauthenticated — which forced `allow read: if true` on /users
+     * and left every user's name, email and phone readable by anyone with the project id.
+     * The function runs the same query with admin credentials and returns booleans only, so
+     * the collection can now be locked to its owner.
+     *
+     * On any failure this reports NOT taken. That is the deliberate direction: a false
+     * "already registered" blocks a legitimate person from signing up at all, whereas a
+     * missed duplicate is caught moments later by Firebase Auth itself, which enforces
+     * uniqueness regardless of what this says.
+     */
+    private fun checkAccountExists(
+        email: String? = null,
+        phone: String? = null,
+        excludeUid: String? = null,
+        onResult: (emailTaken: Boolean, phoneTaken: Boolean) -> Unit
+    ) {
+        if (!isFirebaseLive) {
+            // Offline mock mode keeps its old canned answers so the signup UI stays testable.
+            onResult(
+                email?.contains("exists") == true,
+                phone?.let { it.contains("999") || it == "+15550199" } == true
+            )
+            return
+        }
+
+        val payload = hashMapOf<String, Any>()
+        email?.takeIf { it.isNotBlank() }?.let { payload["email"] = it.trim().lowercase() }
+        phone?.takeIf { it.isNotBlank() }?.let { payload["phone"] = it }
+        excludeUid?.takeIf { it.isNotBlank() }?.let { payload["excludeUid"] = it }
+        if (payload.isEmpty()) {
+            onResult(false, false)
+            return
+        }
+
+        FirebaseFunctions.getInstance(FUNCTIONS_REGION)
+            .getHttpsCallable("accountExists")
+            .call(payload)
+            .addOnCompleteListener { task ->
+                if (!task.isSuccessful) {
+                    Log.e(TAG, "accountExists failed", task.exception)
+                    onResult(false, false)
+                    return@addOnCompleteListener
+                }
+                @Suppress("UNCHECKED_CAST")
+                val data = task.result?.data as? Map<String, Any?>
+                onResult(
+                    data?.get("emailTaken") as? Boolean ?: false,
+                    data?.get("phoneTaken") as? Boolean ?: false
+                )
+            }
+    }
+
     fun checkEmailExists(email: String, onResult: (Boolean) -> Unit) {
         val cleanEmail = email.trim().lowercase()
         if (cleanEmail.isBlank()) {
             onResult(false)
             return
         }
-        if (!isFirebaseLive) {
-            onResult(cleanEmail.contains("exists"))
-            return
-        }
-        val db = firestoreDb ?: return onResult(false)
-        db.collection("users")
-            .whereEqualTo("email", cleanEmail)
-            .get()
-            .addOnCompleteListener { task ->
-                if (task.isSuccessful) {
-                    val documents = task.result
-                    onResult(documents != null && !documents.isEmpty)
-                } else {
-                    Log.e(TAG, "checkEmailExists failed", task.exception)
-                    onResult(false)
-                }
-            }
+        checkAccountExists(email = cleanEmail) { emailTaken, _ -> onResult(emailTaken) }
     }
 
-    /**
-     * Checks if the phone number is already registered in Firestore.
-     */
     fun checkPhoneExists(phone: String, onResult: (Boolean) -> Unit) {
         val normalized = normalizePhoneNumber(phone)
         if (normalized.isBlank()) {
             onResult(false)
             return
         }
-        if (!isFirebaseLive) {
-            onResult(normalized.contains("999") || normalized == "+15550199")
-            return
-        }
-        val db = firestoreDb ?: return onResult(false)
-        db.collection("users")
-            .whereEqualTo("phone", normalized)
-            .get()
-            .addOnCompleteListener { task ->
-                if (task.isSuccessful) {
-                    val documents = task.result
-                    onResult(documents != null && !documents.isEmpty)
-                } else {
-                    Log.e(TAG, "checkPhoneExists failed", task.exception)
-                    onResult(false)
-                }
-            }
+        checkAccountExists(phone = normalized) { _, phoneTaken -> onResult(phoneTaken) }
     }
 
     /**
-     * Checks if the phone number is already registered in Firestore,
-     * excluding the specified UID from the results.
-     * Useful during profile completion where the current user's own document should be ignored.
+     * Like [checkPhoneExists], but ignores the given user's own document — used when an
+     * existing user edits their profile and must not be told their own number is taken.
      */
     fun checkPhoneExistsExcludingUser(phone: String, excludeUid: String, onResult: (Boolean) -> Unit) {
         val normalized = normalizePhoneNumber(phone)
@@ -395,29 +419,9 @@ class FirebaseManager(private val context: Context) {
             onResult(false)
             return
         }
-        if (!isFirebaseLive) {
-            onResult(normalized.contains("999") || normalized == "+15550199")
-            return
+        checkAccountExists(phone = normalized, excludeUid = excludeUid) { _, phoneTaken ->
+            onResult(phoneTaken)
         }
-        val db = firestoreDb ?: return onResult(false)
-        db.collection("users")
-            .whereEqualTo("phone", normalized)
-            .get()
-            .addOnCompleteListener { task ->
-                if (task.isSuccessful) {
-                    val documents = task.result
-                    if (documents != null && !documents.isEmpty) {
-                        // Check if the only matching document belongs to the current user
-                        val otherUsers = documents.documents.filter { it.id != excludeUid }
-                        onResult(otherUsers.isNotEmpty())
-                    } else {
-                        onResult(false)
-                    }
-                } else {
-                    Log.e(TAG, "checkPhoneExistsExcludingUser failed", task.exception)
-                    onResult(false)
-                }
-            }
     }
 
     /**
@@ -949,6 +953,22 @@ class FirebaseManager(private val context: Context) {
      * state properties with the fetched Firestore profile to link to the existing account.
      */
     fun loginWithVerifiedPhone(phone: String, onResult: (Boolean, String) -> Unit) {
+        // Sign in FIRST, then read.
+        //
+        // This flow always signed in anonymously — just afterwards, so the profile lookup
+        // ran with no auth token. That is the last thing forcing /users to be publicly
+        // readable, and the fix is only an ordering change: get the token, then query.
+        // Phone ownership has already been proven by the OTP before this is called.
+        if (isFirebaseLive && firebaseAuth != null && firebaseAuth?.currentUser == null) {
+            firebaseAuth?.signInAnonymously()
+                ?.addOnCompleteListener { fetchPhoneProfileAndFinish(phone, onResult) }
+                ?: fetchPhoneProfileAndFinish(phone, onResult)
+        } else {
+            fetchPhoneProfileAndFinish(phone, onResult)
+        }
+    }
+
+    private fun fetchPhoneProfileAndFinish(phone: String, onResult: (Boolean, String) -> Unit) {
         fetchProfileByPhone(phone) { profileJson ->
             if (profileJson == null) {
                 onResult(false, "Phone number is not registered. Please sign up first.")

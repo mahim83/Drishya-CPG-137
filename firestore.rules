@@ -1,13 +1,40 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // ── User profiles ──
+    // These hold names, email addresses and phone numbers.
+    //
+    // This was `allow read: if true` — world-readable, so anyone with the project id could
+    // dump every user's personal details. It was written that way because signup has to ask
+    // "is this email taken?" before anyone is signed in, and phone login looked up a profile
+    // before getting a token. Both are fixed on the client side now:
+    //   - the taken-check runs in the accountExists Cloud Function, which uses admin
+    //     credentials and returns booleans, never documents;
+    //   - phone login signs in before reading instead of after.
+    //
+    // So reads can require auth. A signed-in user may read any profile, which is what the
+    // phone-login lookup needs: it finds an account BY PHONE NUMBER, so it cannot be
+    // restricted to the caller's own document id. That is a deliberate, bounded step down
+    // from "the whole internet" — closing it completely means moving that lookup into a
+    // function that verifies the caller's phone claim.
     match /users/{userId} {
-      allow read: if true;
+      allow read: if request.auth != null;
       allow write: if request.auth != null && request.auth.uid == userId;
     }
+
+    // ── Telemetry ──
+    // Session logs are private to the user who produced them.
     match /telemetry_logs/{logId} {
       allow create: if request.auth != null;
-      allow read, write: if request.auth != null && (resource == null || resource.data.userId == request.auth.uid);
+      allow read, write: if request.auth != null
+        && (resource == null || resource.data.userId == request.auth.uid);
+    }
+
+    // Anything not matched above is denied. Stated explicitly so a new collection is
+    // closed by default rather than inheriting whatever the last rule happened to allow.
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
