@@ -12,6 +12,7 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.tensorflow.lite.Interpreter
@@ -337,6 +338,7 @@ class FaceRecognizer(private val context: Context) {
         detector.close()
         interpreter?.close()
         interpreter = null
+        scope.cancel()
     }
 
     companion object {

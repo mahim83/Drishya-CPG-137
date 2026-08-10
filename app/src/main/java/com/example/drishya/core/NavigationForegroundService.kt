@@ -115,7 +115,7 @@ class NavigationForegroundService : LifecycleService() {
 
         firebaseManager = FirebaseManager(this)
         speakerManager = SpeakerManager(this)
-        visionManager = VisionManager(this)
+        visionManager = VisionManager.get(this)
         earconPlayer = EarconPlayer(this)
         traceRecorder = TraceRecorder(this)
         navigationEngine = NavigationEngine(speakerManager, visionManager, this, earconPlayer)
@@ -579,11 +579,20 @@ class NavigationForegroundService : LifecycleService() {
 
         val response: String = when (classifiedToken) {
             "EXIT" -> {
-                val startLat = if (DrishyaState.currentLatitude != 0.0) DrishyaState.currentLatitude else 37.7749
-                val startLng = if (DrishyaState.currentLongitude != 0.0) DrishyaState.currentLongitude else -122.4194
-                DrishyaState.setNavigationGoal("EXIT", startLat + 0.0003, startLng + 0.0003)
-                firebaseManager.addLog(type = "NAVIGATION", description = "Outdoor target set: EXIT")
-                "" // the engine announces the goal itself
+                // Route to the exit the MAP knows about. This previously invented a
+                // destination 33 m north-east of the user — and, with no GPS fix, 33 m
+                // north-east of SAN FRANCISCO — then guided them toward it with complete
+                // confidence. Walking a blind user to a fabricated point is the worst
+                // failure this app can produce, because it never announces itself as one.
+                val exitNode = resolveExitToken()
+                if (exitNode != null) {
+                    journey.requestIndoorDestination()
+                    DrishyaState.setNavigationGoal(exitNode)
+                    firebaseManager.addLog(type = "NAVIGATION", description = "Routing to exit node $exitNode")
+                    "" // the engine announces the route itself
+                } else {
+                    "I don't know where the exit is on this map. Record one, or say the name of a place."
+                }
             }
             "WHAT_IS_IN_FRONT" -> {
                 val obstacle = visionManager.getLatestObstacle()
@@ -1382,7 +1391,11 @@ class NavigationForegroundService : LifecycleService() {
         voiceIntentManager.destroy()
         stepDetector.stop()
         compassSensor.stop()
-        visionManager.destroy()
+        // NOT destroyed: the pipeline is process-scoped and shared with the UI, and this
+        // service restarts itself whenever a map is saved. Tearing down the interpreters
+        // and the analysis executor here would leave the restarted service — and any open
+        // screen — with a dead camera lane. CameraX unbinds on its own when this
+        // LifecycleService ends.
         speakerManager.destroy()
         earconPlayer.release()
         traceRecorder.close()

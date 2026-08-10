@@ -86,7 +86,7 @@ class MainActivity : ComponentActivity() {
         // Location updates are owned entirely by the service — this activity used to build a
         // FusedLocationProviderClient it never called, purely as startup cost.
         firebaseManager = FirebaseManager(this)
-        visionManager = VisionManager(this)
+        visionManager = VisionManager.get(this)
 
         // While this activity is visible it OWNS the camera (binding the preview unbinds
         // the service's analysis), so its detections must reach the service — which owns

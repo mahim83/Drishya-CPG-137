@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.example.drishya.core.DrishyaState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.tensorflow.lite.DataType
@@ -353,6 +354,7 @@ class YoloObjectDetector(private val context: Context) {
     fun destroy() {
         interpreter?.close()
         interpreter = null
+        scope.cancel()
     }
 
     companion object {

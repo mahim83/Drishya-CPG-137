@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
  * Manages the CameraX lifecycle, initializing the camera provider, and routing 
  * real-time frames into the text extraction analysis pipeline.
  */
-class VisionManager(private val context: Context) {
+class VisionManager private constructor(private val context: Context) {
 
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val textReader = TextReader()
@@ -438,6 +438,27 @@ class VisionManager(private val context: Context) {
     }
 
     companion object {
+        @Volatile
+        private var instance: VisionManager? = null
+
+        /**
+         * The process's single vision pipeline.
+         *
+         * The activity and the service both need one, and they used to each build their
+         * own — loading TWO YOLO interpreters and TWO MobileFaceNets, roughly 17 MB of
+         * duplicated models, on a phone already running the camera and GPS. Only one of
+         * them can hold the camera at a time, so the second set was pure waste.
+         *
+         * Sharing also fixes a correctness bug: face ENROLMENT happens in the UI, but
+         * RECOGNITION happens in the service. With separate instances the service kept its
+         * own stale in-memory gallery, so someone you had just enrolled might not be
+         * recognised until the app was restarted.
+         */
+        fun get(context: Context): VisionManager =
+            instance ?: synchronized(this) {
+                instance ?: VisionManager(context.applicationContext).also { instance = it }
+            }
+
         /** A cached OCR frame older than this no longer shows what the user faces. */
         private const val OCR_FRAME_FRESH_MS = 4000L
 

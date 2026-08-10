@@ -10,6 +10,7 @@ import com.example.drishya.navigation.IndoorRouter
 import kotlin.math.PI
 import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -159,6 +160,9 @@ class StepDetector(
         sensorManager.unregisterListener(this)
         isUsingAccelerometerFallback = false
         Log.d(TAG, "=== StepDetector STOP — all listeners unregistered ===")
+        // The service restarts itself whenever a map is saved, so a scope left running
+        // here would accumulate one live position-maths coroutine per restart.
+        computeScope.cancel()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
