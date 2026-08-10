@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Adaptive Icon Foreground for Drishya
+    108dp canvas; safe zone is the inner 72dp (18dp inset on each side).
+    We draw a stylised "D" eye-compass mark inside that 72dp safe circle.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer shield / hexagon shape (silver gradient simulation) -->
+    <path
+        android:fillColor="#E8EAED"
+        android:pathData="
+          M54,18
+          L74,26
+          L86,44
+          L86,64
+          L74,82
+          L54,90
+          L34,82
+          L22,64
+          L22,44
+          L34,26
+          Z" />
+
+    <!-- Inner shield highlight -->
+    <path
+        android:fillColor="#C8CAD0"
+        android:pathData="
+          M54,22
+          L72,29
+          L83,46
+          L83,62
+          L72,79
+          L54,86
+          L36,79
+          L25,62
+          L25,46
+          L36,29
+          Z" />
+
+    <!-- Eye oval (white) using pathData: cx=54, cy=54, rx=20, ry=13 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M 34,54 a 20,13 0 1,0 40,0 a 20,13 0 1,0 -40,0" />
+
+    <!-- Eye iris (deep indigo) using pathData: cx=54, cy=54, rx=9, ry=9 -->
+    <path
+        android:fillColor="#3730A3"
+        android:pathData="M 45,54 a 9,9 0 1,0 18,0 a 9,9 0 1,0 -18,0" />
+
+    <!-- Eye pupil (white highlight) using pathData: cx=54, cy=54, rx=4, ry=4 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M 50,54 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0" />
+
+    <!-- Compass North tick -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M54,44 L55.5,49 L52.5,49 Z" />
+
+    <!-- Compass South tick -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M54,64 L55.5,59 L52.5,59 Z" />
+
+    <!-- Compass East tick -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M64,54 L59,55.5 L59,52.5 Z" />
+
+    <!-- Compass West tick -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M44,54 L49,55.5 L49,52.5 Z" />
+
+    <!-- Top bracket left arm -->
+    <path
+        android:strokeColor="#9CA3AF"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M34,36 L34,30 L42,30" />
+
+    <!-- Top bracket right arm -->
+    <path
+        android:strokeColor="#9CA3AF"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M74,36 L74,30 L66,30" />
+
+    <!-- Bottom bracket left arm -->
+    <path
+        android:strokeColor="#9CA3AF"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M34,72 L34,78 L42,78" />
+
+    <!-- Bottom bracket right arm -->
+    <path
+        android:strokeColor="#9CA3AF"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M74,72 L74,78 L66,78" />
+
+</vector>

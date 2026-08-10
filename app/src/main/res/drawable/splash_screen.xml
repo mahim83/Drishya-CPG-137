@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Splash screen background layer-list.
+    - Item 1: solid white/off-white background  
+    - Item 2: logo bitmap centered with insets so it appears properly sized (~240dp wide)
+    On a typical 400dp-wide screen, 80dp inset each side → 240dp icon width.
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Clean off-white background -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#F8FAFC" />
+        </shape>
+    </item>
+
+    <!-- Logo: centered and properly sized -->
+    <item>
+        <bitmap
+            android:src="@drawable/drishya_logo"
+            android:gravity="center"
+            android:tileMode="disabled" />
+    </item>
+
+</layer-list>

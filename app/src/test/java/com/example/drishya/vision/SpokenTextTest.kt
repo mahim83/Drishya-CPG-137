@@ -1,0 +1,101 @@
+package com.example.drishya.vision
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pins the shaping that turns OCR layout into speech. The cases here are the ones that
+ * actually reached the user's ears as garbage: spaced-out signage read letter by letter,
+ * and wrapped sentences chopped into comma-separated fragments.
+ */
+class SpokenTextTest {
+
+    @Test
+    fun `letters spaced across lines become one word`() {
+        // A sign reading "EXIT" with each letter on its own row — the exact input that
+        // made the app spell text out one character at a time.
+        assertEquals("EXIT.", SpokenText.forSpeech("E\nX\nI\nT"))
+    }
+
+    @Test
+    fun `letters spaced across one line become one word`() {
+        assertEquals("EXIT NOW.", SpokenText.forSpeech("E X I T  N O W"))
+    }
+
+    @Test
+    fun `a wrapped sentence is joined, not chopped into fragments`() {
+        val raw = "Please use the side\nentrance during\nconstruction"
+        assertEquals("Please use the side entrance during construction.", SpokenText.forSpeech(raw))
+    }
+
+    @Test
+    fun `separate notices become separate sentences`() {
+        val raw = "Reception\nSecond floor\nOpen 9 to 5"
+        assertEquals("Reception. Second floor. Open 9 to 5.", SpokenText.forSpeech(raw))
+    }
+
+    @Test
+    fun `existing punctuation is respected rather than doubled`() {
+        assertEquals("Danger. Keep out.", SpokenText.forSpeech("Danger.\nKeep out."))
+    }
+
+    @Test
+    fun `short real words are not mistaken for spaced letters`() {
+        // Two lone tokens is normal labelling, not a spaced-out word.
+        assertEquals("A 4.", SpokenText.forSpeech("A 4"))
+    }
+
+    @Test
+    fun `decorative rules and bullets are dropped`() {
+        val raw = "MENU\n--------\n* Tea\n* Coffee"
+        assertEquals("MENU. Tea. Coffee.", SpokenText.forSpeech(raw))
+    }
+
+    @Test
+    fun `a repeated line is only spoken once`() {
+        assertEquals("Exit.", SpokenText.forSpeech("Exit\nExit\nExit"))
+    }
+
+    @Test
+    fun `blank and whitespace-only input yields nothing to speak`() {
+        assertEquals("", SpokenText.forSpeech(""))
+        assertEquals("", SpokenText.forSpeech("   \n\n  \n"))
+        assertEquals("", SpokenText.forSpeech("---\n***\n|||"))
+    }
+
+    @Test
+    fun `a wall of text stops at a sentence and says there is more`() {
+        val raw = (1..60).joinToString("\n") { "Notice number $it." }
+        val spoken = SpokenText.forSpeech(raw)
+        assertTrue("should be capped, was ${spoken.length}", spoken.length < 500)
+        assertTrue(spoken.contains("more text"))
+        // Cut cleanly, not mid-word.
+        assertFalse(spoken.substringBefore(" There's more").endsWith("Notice number"))
+    }
+
+    @Test
+    fun `short text is left alone`() {
+        assertEquals("Platform 3.", SpokenText.forSpeech("Platform 3"))
+    }
+
+    @Test
+    fun `collapsed whitespace never leaves gaps before punctuation`() {
+        assertEquals("Closed today.", SpokenText.forSpeech("Closed    today ."))
+    }
+
+    // ── Script detection, for picking the right voice ──
+
+    @Test
+    fun `devanagari is detected so a Hindi voice can be chosen`() {
+        assertTrue(SpokenText.containsDevanagari("प्रवेश द्वार"))
+        assertTrue(SpokenText.containsDevanagari("Exit / निकास"))
+    }
+
+    @Test
+    fun `plain english is not flagged as devanagari`() {
+        assertFalse(SpokenText.containsDevanagari("Emergency Exit"))
+        assertFalse(SpokenText.containsDevanagari(""))
+    }
+}

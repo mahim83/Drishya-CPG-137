@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body>
+<title>Drishya Indoor Map</title>
+<style>
+  :root {
+    --bg: #f4f6f5;
+    --card: #ffffff;
+    --ink: #22312e;
+    --muted: #5d706c;
+    --line: #d9e0de;
+    --grid: rgba(34, 49, 46, 0.05);
+    --corridor: #e9eeec;
+    --corridor-edge: #c7d2cf;
+    --dest-bg: #dff0ed;
+    --dest-edge: #2c8078;
+    --dest-ink: #0f5f58;
+    --land-bg: #edf0ef;
+    --land-edge: #a9b6b3;
+    --land-ink: #566662;
+    --start-bg: #f9ead2;
+    --start-edge: #c07a1f;
+    --start-ink: #8a5410;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101514;
+      --card: #171e1c;
+      --ink: #e4edeb;
+      --muted: #92a5a1;
+      --line: #2b3634;
+      --grid: rgba(228, 237, 235, 0.05);
+      --corridor: #1f2826;
+      --corridor-edge: #3a4744;
+      --dest-bg: #143f3a;
+      --dest-edge: #3ba396;
+      --dest-ink: #8ee6da;
+      --land-bg: #222b29;
+      --land-edge: #4c5b58;
+      --land-ink: #a4b5b1;
+      --start-bg: #3c2b10;
+      --start-edge: #d99a3d;
+      --start-ink: #f0c684;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #101514;
+    --card: #171e1c;
+    --ink: #e4edeb;
+    --muted: #92a5a1;
+    --line: #2b3634;
+    --grid: rgba(228, 237, 235, 0.05);
+    --corridor: #1f2826;
+    --corridor-edge: #3a4744;
+    --dest-bg: #143f3a;
+    --dest-edge: #3ba396;
+    --dest-ink: #8ee6da;
+    --land-bg: #222b29;
+    --land-edge: #4c5b58;
+    --land-ink: #a4b5b1;
+    --start-bg: #3c2b10;
+    --start-edge: #d99a3d;
+    --start-ink: #f0c684;
+  }
+  :root[data-theme="light"] {
+    --bg: #f4f6f5;
+    --card: #ffffff;
+    --ink: #22312e;
+    --muted: #5d706c;
+    --line: #d9e0de;
+    --grid: rgba(34, 49, 46, 0.05);
+    --corridor: #e9eeec;
+    --corridor-edge: #c7d2cf;
+    --dest-bg: #dff0ed;
+    --dest-edge: #2c8078;
+    --dest-ink: #0f5f58;
+    --land-bg: #edf0ef;
+    --land-edge: #a9b6b3;
+    --land-ink: #566662;
+    --start-bg: #f9ead2;
+    --start-edge: #c07a1f;
+    --start-ink: #8a5410;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    line-height: 1.5;
+    margin: 0;
+    padding: 32px 16px 56px;
+  }
+  .wrap { max-width: 620px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+
+  header h1 {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    margin: 0 0 4px;
+    text-wrap: balance;
+  }
+  header p { margin: 0; color: var(--muted); font-size: 14px; max-width: 52ch; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 18px;
+  }
+  .map-scroll { overflow-x: auto; }
+  svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+
+  .svg-label { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .mono, .dist {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 22px;
+    font-size: 12.5px;
+    color: var(--muted);
+    padding: 2px 4px 0;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .sw { width: 13px; height: 13px; border-radius: 4px; flex: none; }
+  .sw.dest { background: var(--dest-bg); border: 1.5px solid var(--dest-edge); }
+  .sw.land { background: var(--land-bg); border: 1.5px solid var(--land-edge); }
+  .sw.start { background: var(--start-bg); border: 1.5px solid var(--start-edge); }
+  .sw.junc { background: transparent; border: 1.5px solid var(--land-edge); border-radius: 50%; width: 10px; height: 10px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  caption {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding-bottom: 10px;
+  }
+  th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--muted);
+    border-bottom: 1px solid var(--line);
+    padding: 0 10px 7px 0;
+  }
+  td { padding: 8px 10px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  td.say { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; color: var(--dest-ink); white-space: nowrap; }
+  td.say.none { color: var(--muted); }
+  .foot { font-size: 12px; color: var(--muted); margin: 0; padding: 0 4px; }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>Drishya — Indoor Map</h1>
+    <p>Distances are in meters, measured along the corridor. <strong>Forward</strong> is the
+    direction you face standing in the Lobby.</p>
+  </header>
+
+  <div class="card map-scroll">
+    <svg viewBox="0 0 448 690" width="448" role="img" aria-label="2D floor plan: a central corridor runs forward from the Lobby, with the Drawing Room 4 meters right at 3 meters, the Washroom 3 meters left at 5 meters, the Sleeping Room 4 meters right at 8 meters, the Stairs 4 meters left at 10 meters, and the Garden 6 meters behind the Lobby.">
+    <defs>
+      <marker id="arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0.6 L7,4 L0,7.4 Z" fill="var(--start-edge)"></path>
+      </marker>
+      <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+        <path d="M36,0 L0,0 0,36" fill="none" stroke="var(--grid)" stroke-width="1"></path>
+      </pattern>
+    </defs>
+
+    <!-- metre grid -->
+    <rect x="0" y="0" width="448" height="690" fill="url(#grid)"></rect>
+
+    <!-- corridors -->
+    <rect x="200" y="54" width="32" height="576" rx="8" fill="var(--corridor)" stroke="var(--corridor-edge)"></rect>
+    <rect x="216" y="290" width="144" height="32" rx="8" fill="var(--corridor)" stroke="var(--corridor-edge)"></rect>
+    <rect x="100" y="218" width="116" height="32" rx="8" fill="var(--corridor)" stroke="var(--corridor-edge)"></rect>
+    <rect x="216" y="110" width="144" height="32" rx="8" fill="var(--corridor)" stroke="var(--corridor-edge)"></rect>
+    <rect x="64" y="38" width="152" height="32" rx="8" fill="var(--corridor)" stroke="var(--corridor-edge)"></rect>
+
+    <!-- corridor distance labels -->
+    <text class="dist" x="240" y="364" font-size="11" fill="var(--muted)">3 m</text>
+    <text class="dist" x="240" y="274" font-size="11" fill="var(--muted)">2 m</text>
+    <text class="dist" x="240" y="184" font-size="11" fill="var(--muted)">3 m</text>
+    <text class="dist" x="240" y="94" font-size="11" fill="var(--muted)">2 m</text>
+    <text class="dist" x="240" y="526" font-size="11" fill="var(--muted)">6 m</text>
+    <text class="dist" x="280" y="284" font-size="11" fill="var(--muted)" text-anchor="middle">4 m</text>
+    <text class="dist" x="158" y="212" font-size="11" fill="var(--muted)" text-anchor="middle">3 m</text>
+    <text class="dist" x="280" y="104" font-size="11" fill="var(--muted)" text-anchor="middle">4 m</text>
+    <text class="dist" x="140" y="32" font-size="11" fill="var(--muted)" text-anchor="middle">4 m</text>
+
+    <!-- forward direction arrow beside the lobby -->
+    <line x1="258" y1="446" x2="258" y2="398" stroke="var(--start-edge)" stroke-width="2" marker-end="url(#arrow)"></line>
+    <text class="svg-label" x="266" y="426" font-size="10.5" fill="var(--start-ink)">forward</text>
+
+    <!-- hidden junctions -->
+    <circle cx="216" cy="306" r="5" fill="var(--card)" stroke="var(--land-edge)" stroke-width="1.5"></circle>
+    <circle cx="216" cy="234" r="5" fill="var(--card)" stroke="var(--land-edge)" stroke-width="1.5"></circle>
+    <circle cx="216" cy="126" r="5" fill="var(--card)" stroke="var(--land-edge)" stroke-width="1.5"></circle>
+    <circle cx="216" cy="54" r="5" fill="var(--card)" stroke="var(--land-edge)" stroke-width="1.5"></circle>
+
+    <!-- rooms: voice destinations -->
+    <g>
+      <rect x="62" y="206" width="88" height="56" rx="10" fill="var(--dest-bg)" stroke="var(--dest-edge)" stroke-width="1.5"></rect>
+      <text class="svg-label" x="106" y="230" font-size="12.5" font-weight="600" fill="var(--dest-ink)" text-anchor="middle">Washroom</text>
+      <text class="mono" x="106" y="247" font-size="10" fill="var(--dest-ink)" text-anchor="middle">say “washroom”</text>
+    </g>
+    <g>
+      <rect x="26" y="26" width="88" height="56" rx="10" fill="var(--dest-bg)" stroke="var(--dest-edge)" stroke-width="1.5"></rect>
+      <text class="svg-label" x="70" y="50" font-size="12.5" font-weight="600" fill="var(--dest-ink)" text-anchor="middle">Stairs</text>
+      <text class="mono" x="70" y="67" font-size="10" fill="var(--dest-ink)" text-anchor="middle">say “stairs”</text>
+    </g>
+
+    <!-- rooms: voice destinations (continued) -->
+    <g>
+      <rect x="352" y="278" width="88" height="56" rx="10" fill="var(--dest-bg)" stroke="var(--dest-edge)" stroke-width="1.5"></rect>
+      <text class="svg-label" x="396" y="302" font-size="12.5" font-weight="600" fill="var(--dest-ink)" text-anchor="middle">Drawing Room</text>
+      <text class="mono" x="396" y="319" font-size="10" fill="var(--dest-ink)" text-anchor="middle">say “drawing room”</text>
+    </g>
+    <g>
+      <rect x="352" y="98" width="88" height="56" rx="10" fill="var(--dest-bg)" stroke="var(--dest-edge)" stroke-width="1.5"></rect>
+      <text class="svg-label" x="396" y="122" font-size="12.5" font-weight="600" fill="var(--dest-ink)" text-anchor="middle">Sleeping Room</text>
+      <text class="mono" x="396" y="139" font-size="10" fill="var(--dest-ink)" text-anchor="middle">say “sleeping room”</text>
+    </g>
+    <g>
+      <rect x="172" y="602" width="88" height="56" rx="10" fill="var(--dest-bg)" stroke="var(--dest-edge)" stroke-width="1.5"></rect>
+      <text class="svg-label" x="216" y="626" font-size="12.5" font-weight="600" fill="var(--dest-ink)" text-anchor="middle">Garden</text>
+      <text class="mono" x="216" y="643" font-size="10" fill="var(--dest-ink)" text-anchor="middle">say “garden”</text>
+    </g>
+
+    <!-- lobby (start) -->
+    <g>
+      <rect x="166" y="386" width="100" height="56" rx="10" fill="var(--start-bg)" stroke="var(--start-edge)" stroke-width="1.5"></rect>
+      <circle cx="216" cy="404" r="5" fill="var(--start-edge)"></circle>
+      <text class="svg-label" x="216" y="424" font-size="12.5" font-weight="700" fill="var(--start-ink)" text-anchor="middle">Lobby</text>
+      <text class="mono" x="216" y="437" font-size="10" fill="var(--start-ink)" text-anchor="middle">you start here</text>
+    </g>
+
+    <!-- scale bar: 3 m -->
+    <g>
+      <line x1="26" y1="664" x2="134" y2="664" stroke="var(--muted)" stroke-width="2"></line>
+      <line x1="26" y1="658" x2="26" y2="670" stroke="var(--muted)" stroke-width="2"></line>
+      <line x1="134" y1="658" x2="134" y2="670" stroke="var(--muted)" stroke-width="2"></line>
+      <text class="dist" x="80" y="656" font-size="10.5" fill="var(--muted)" text-anchor="middle">3 m</text>
+    </g>
+    </svg>
+  </div>
+
+  <div class="legend">
+    <span><i class="sw start"></i>Start point</span>
+    <span><i class="sw dest"></i>Voice destination (sign also used for camera position fix)</span>
+    <span><i class="sw junc"></i>Corridor junction (never spoken)</span>
+  </div>
+
+  <div class="card">
+    <table>
+      <caption>Routes from the lobby</caption>
+      <thead>
+        <tr><th>Destination</th><th>Route</th><th>Voice command</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Washroom</td><td>5 m forward, then 3 m left</td><td class="say">“washroom” · “toilet”</td></tr>
+        <tr><td>Stairs</td><td>10 m forward, then 4 m left</td><td class="say">“stairs”</td></tr>
+        <tr><td>Drawing Room</td><td>3 m forward, then 4 m right</td><td class="say">“drawing room”</td></tr>
+        <tr><td>Sleeping Room</td><td>8 m forward, then 4 m right</td><td class="say">“sleeping room” · “bedroom”</td></tr>
+        <tr><td>Garden</td><td>6 m behind the lobby</td><td class="say">“garden”</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="foot">Source: <code>app/src/main/assets/indoor_map.json</code> — landmarks are used by the
+  camera to correct your tracked position when it reads a room's sign.</p>
+</div>
+
+</body>
+</html>

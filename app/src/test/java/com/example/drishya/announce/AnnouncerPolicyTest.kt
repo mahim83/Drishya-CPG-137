@@ -1,0 +1,277 @@
+package com.example.drishya.announce
+
+import com.example.drishya.vision.DetectionResult
+import com.example.drishya.vision.FaceSighting
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pins down WHEN the app is allowed to talk — the entire overwhelm fix lives in these
+ * rules, so they are locked by test rather than by hoping nobody retunes a constant.
+ */
+class AnnouncerPolicyTest {
+
+    // Starts well past every cooldown constant: cooldown state initializes to 0, so a
+    // clock starting AT 0 would read as "everything alerted just now" and block all
+    // first announcements — an artifact real wall-clock time can never produce.
+    private var now = 1_000_000L
+    private val world = WorldModel { now }
+    private val policy = AnnouncerPolicy(world) { now }
+
+    private fun obstacle(label: String, distance: Float, offset: Float = 0f) =
+        DetectionResult(label = label, confidence = 0.9f, relativeDistance = distance, horizontalOffset = offset)
+
+    private fun namedFace(name: String = "Rahul", approaching: Boolean = false, trackId: Int = 1) =
+        FaceSighting(name, 0.92f, 2.0f, approaching, trackId)
+
+    /** Advances time and reports a closing obstacle so TTC becomes computable. */
+    private fun closingObstacle(label: String, from: Float, to: Float, spanMs: Long = 1000L) {
+        world.noteObstacle(obstacle(label, from))
+        now += spanMs
+        world.noteObstacle(obstacle(label, to))
+    }
+
+    // ── The core promise: standing still means silence ──
+
+    @Test
+    fun `stationary and idle - nearby obstacle is not spoken`() {
+        world.noteObstacle(obstacle("chair", 1.2f))
+        assertNull(policy.tick(navigating = false))
+    }
+
+    @Test
+    fun `stationary but something closing fast is still an emergency`() {
+        // The user stands still; a person walks straight at them. No steps taken,
+        // but TTC is short — this must break through the stationary silence.
+        closingObstacle("person", 3.0f, 1.5f) // 1.5 m/s → ttc 1.0s
+        val decision = policy.tick(navigating = false)
+        assertNotNull(decision)
+        assertTrue(decision!!.urgent)
+        assertTrue(decision.text.startsWith("Person"))
+    }
+
+    // ── Walking, not navigating: one calm aggregated mention ──
+
+    @Test
+    fun `walking idle - in-path obstacle produces one deferrable ambient mention`() {
+        world.noteStep()
+        world.noteObstacle(obstacle("chair", 1.2f))
+        val decision = policy.tick(navigating = false)
+        assertNotNull(decision)
+        assertFalse(decision!!.urgent)
+        assertTrue(decision.deferrable)
+        assertTrue(decision.text.startsWith("Chair"))
+
+        // Immediately after: cooldown holds, no chatter stream.
+        world.noteObstacle(obstacle("chair", 1.1f))
+        assertNull(policy.tick(navigating = false))
+    }
+
+    @Test
+    fun `walking idle - multiple objects aggregate into one sentence`() {
+        world.noteStep()
+        world.noteObstacle(obstacle("chair", 1.0f))
+        world.noteObstacle(obstacle("dining table", 2.0f))
+        val decision = policy.tick(navigating = false)
+        assertNotNull(decision)
+        assertTrue(decision!!.text.startsWith("Several objects ahead."))
+        assertTrue(decision.text.contains("Chair")) // nearest is the one described
+    }
+
+    @Test
+    fun `side obstacle is not mentioned at all`() {
+        world.noteStep()
+        world.noteObstacle(obstacle("chair", 1.2f, offset = 0.8f))
+        assertNull(policy.tick(navigating = false))
+    }
+
+    // ── Navigating: guidance owns the voice ──
+
+    @Test
+    fun `navigating - non-urgent in-path obstacle becomes a soft earcon not words`() {
+        world.noteStep()
+        world.noteObstacle(obstacle("chair", 1.2f))
+        val decision = policy.tick(navigating = true)
+        assertNotNull(decision)
+        assertTrue(decision!!.softEarcon)
+        assertEquals("", decision.text)
+
+        // Earcon has its own cooldown too.
+        assertNull(policy.tick(navigating = true))
+    }
+
+    @Test
+    fun `navigating - imminent collision is spoken as emergency`() {
+        world.noteStep()
+        closingObstacle("chair", 2.0f, 1.0f) // ttc 1.0s
+        val decision = policy.tick(navigating = true)
+        assertNotNull(decision)
+        assertTrue(decision!!.urgent)
+
+        // Same label re-alerting is throttled.
+        world.noteObstacle(obstacle("chair", 0.9f))
+        assertNull(policy.tick(navigating = true))
+    }
+
+    // ── Faces ──
+
+    @Test
+    fun `named face announced once then respects cooldown`() {
+        world.noteFaces(listOf(namedFace()))
+        val first = policy.tick(navigating = false)
+        assertNotNull(first)
+        assertTrue(first!!.deferrable)
+        assertTrue(first.text.contains("Rahul"))
+
+        now += 6000L
+        world.noteFaces(listOf(namedFace()))
+        assertNull(policy.tick(navigating = false)) // same track, inside 20s
+    }
+
+    @Test
+    fun `named face re-announced when they left and came back`() {
+        world.noteFaces(listOf(namedFace(trackId = 1)))
+        assertNotNull(policy.tick(navigating = false))
+
+        now += 6000L // past reappear gap, inside main cooldown
+        world.noteFaces(listOf(namedFace(trackId = 2))) // NEW track = re-entered view
+        val again = policy.tick(navigating = false)
+        assertNotNull(again)
+        assertTrue(again!!.text.contains("Rahul"))
+    }
+
+    @Test
+    fun `generic person hazard suppressed while a named face is fresh`() {
+        world.noteStep()
+        world.noteFaces(listOf(namedFace()))
+        policy.tick(navigating = false) // consumes the face announcement
+
+        world.noteObstacle(obstacle("person", 1.2f))
+        // The person obstacle must NOT be spoken — the face lane already covers them.
+        assertNull(policy.tick(navigating = false))
+    }
+
+    @Test
+    fun `unknown approaching person mentioned with long cooldown`() {
+        world.noteFaces(listOf(FaceSighting(null, 0.5f, 2.0f, approaching = true, trackId = 3)))
+        val decision = policy.tick(navigating = false)
+        assertNotNull(decision)
+        assertTrue(decision!!.deferrable)
+        assertTrue(decision.text.contains("don't recognize"))
+
+        now += 60_000L
+        world.noteFaces(listOf(FaceSighting(null, 0.5f, 2.0f, approaching = true, trackId = 4)))
+        assertNull(policy.tick(navigating = false)) // 3-minute cooldown holds
+    }
+
+    // ── Simulator demo mode ──
+
+    @Test
+    fun `simulation mode bypasses movement gating so demos stay audible`() {
+        // Mock obstacle, user "standing still" at a desk testing the SIM tab.
+        world.noteObstacle(obstacle("person", 0.8f))
+        val decision = policy.tick(navigating = false, simulationDemo = true)
+        assertNotNull(decision)
+        assertTrue(decision!!.urgent)
+    }
+
+    // ── No repetition: the field complaint was "it speaks again and again" ──
+
+    /** Walks around an unchanged room for [seconds], counting everything spoken. */
+    private fun walkAround(seconds: Int, vararg furniture: Pair<String, Float>): Int {
+        var spoken = 0
+        repeat(seconds) {
+            world.noteStep()
+            furniture.forEach { (label, d) -> world.noteObstacle(obstacle(label, d)) }
+            policy.tick(navigating = false)?.let { if (it.text.isNotEmpty()) spoken++ }
+            now += 1000L
+        }
+        return spoken
+    }
+
+    @Test
+    fun `a room full of furniture is announced once, not on a loop`() {
+        // The exact field failure: several labels in view let per-label cooldowns
+        // interleave into a stream of alerts that never stopped.
+        val spoken = walkAround(
+            120,
+            "couch" to 1.5f, "chair" to 1.8f, "tv" to 2.0f, "dining table" to 2.2f
+        )
+        assertTrue("expected at most one mention in two minutes, got $spoken", spoken <= 1)
+    }
+
+    @Test
+    fun `an unchanged obstacle is never repeated however long you stand near it`() {
+        world.noteStep()
+        world.noteObstacle(obstacle("couch", 1.4f))
+        assertNotNull(policy.tick(navigating = false))
+
+        // Five minutes of the same couch at the same distance.
+        repeat(300) {
+            now += 1000L
+            world.noteStep()
+            world.noteObstacle(obstacle("couch", 1.4f))
+            assertNull("couch was re-announced with nothing changed", policy.tick(navigating = false))
+        }
+    }
+
+    @Test
+    fun `an obstacle getting materially closer IS worth repeating`() {
+        world.noteStep()
+        world.noteObstacle(obstacle("couch", 2.4f)) // inside the ambient range
+        assertNotNull(policy.tick(navigating = false))
+
+        now += 10_000L
+        world.noteStep()
+        world.noteObstacle(obstacle("couch", 1.2f)) // 1.2 m closer
+        val second = policy.tick(navigating = false)
+        assertNotNull("closing on a known obstacle must still warn", second)
+        assertTrue(second!!.text.startsWith("Couch"))
+    }
+
+    @Test
+    fun `leaving a room and coming back makes it worth mentioning again`() {
+        world.noteStep()
+        world.noteObstacle(obstacle("couch", 1.5f))
+        assertNotNull(policy.tick(navigating = false))
+
+        // Out of sight for a minute — nothing reported at all.
+        now += 60_000L
+        world.noteStep()
+        world.noteObstacle(obstacle("couch", 1.5f))
+        assertNotNull("a re-entered room is news again", policy.tick(navigating = false))
+    }
+
+    // ── The off switch ──
+
+    @Test
+    fun `muting object alerts silences hazards but not people`() {
+        policy.obstacleAlertsEnabled = false
+
+        closingObstacle("couch", 3.0f, 1.0f) // would otherwise be an emergency
+        assertNull("muted object alerts still spoke", policy.tick(navigating = false))
+
+        world.noteFaces(listOf(namedFace("Rahul")))
+        val face = policy.tick(navigating = false)
+        assertNotNull("muting objects must not silence people", face)
+        assertTrue(face!!.text.contains("Rahul"))
+    }
+
+    @Test
+    fun `unmuting restores obstacle alerts`() {
+        policy.obstacleAlertsEnabled = false
+        world.noteStep()
+        world.noteObstacle(obstacle("chair", 1.2f))
+        assertNull(policy.tick(navigating = false))
+
+        policy.obstacleAlertsEnabled = true
+        now += 1000L
+        world.noteStep()
+        world.noteObstacle(obstacle("chair", 1.2f))
+        assertNotNull(policy.tick(navigating = false))
+    }
+}

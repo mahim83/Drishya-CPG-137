@@ -1,0 +1,396 @@
+package com.example.drishya.mapping
+
+import com.example.drishya.navigation.IndoorMap
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Builds an indoor map by WALKING it.
+ *
+ * The user stands at the entrance, starts a recording, and walks to each place they care
+ * about, saying "mark kitchen" when they arrive. Every verified stride is dead-reckoned
+ * into an (x, y) offset, so the distance between two marks is the distance the user
+ * actually walked — not a guess.
+ *
+ * This exists because the two previous ways to get a map both fall short in a home:
+ *  - the AI floor-plan flow needs a printed floor plan, which a house doesn't have;
+ *  - and its coordinates are proportional guesses, so announced metres can be far off.
+ * A recorded map is metrically true by construction, and needs no network at all.
+ *
+ * Coordinate frame matches IndoorMap: +Y is forward from the start point, +X is right,
+ * origin (0,0) at the anchor. Headings are relative to the user's facing when recording
+ * starts, which is exactly the convention IndoorRouter expects for a session's first goal.
+ *
+ * Pure Kotlin with no Android dependencies, so the whole graph-building behaviour is
+ * unit-testable on the JVM.
+ */
+class MapRecorder {
+
+    /** A place the user named, at the position they were standing when they named it. */
+    data class Mark(
+        val id: String,
+        val displayName: String,
+        val x: Float,
+        val y: Float,
+        val aliases: List<String> = emptyList()
+    )
+
+    /** Outcome of a mark request, so the caller can speak the right thing back. */
+    sealed class MarkResult {
+        /**
+         * A new place was recorded.
+         *
+         * [distanceFromPreviousM] is the STRAIGHT-LINE gap to the previous mark — the same
+         * quantity stored in the map and later spoken during navigation, so what the user
+         * hears while recording is what the map actually contains.
+         *
+         * [walkedFromPreviousM] is the path they physically walked to get here. It is the
+         * larger of the two whenever the route curved or turned, and it is the number that
+         * reveals a bad stride estimate — but it is NOT what the map stores, so announcing
+         * it made a recorded map look wrong when it wasn't.
+         */
+        data class Added(
+            val mark: Mark,
+            val distanceFromPreviousM: Float,
+            val walkedFromPreviousM: Float
+        ) : MarkResult()
+
+        /** The user returned to somewhere already marked — recorded as a loop closure. */
+        data class Revisited(val mark: Mark) : MarkResult()
+
+        data class Rejected(val reason: String) : MarkResult()
+    }
+
+    private val marks = LinkedHashMap<String, Mark>()
+
+    /** Walked connections between mark ids, in the order they were created. */
+    private val edges = LinkedHashSet<Pair<String, String>>()
+
+    private var recording = false
+    private var anchorId: String? = null
+    private var lastMarkId: String? = null
+
+    /** Live dead-reckoned position relative to the anchor, in metres. */
+    var x: Float = 0f
+        private set
+
+    var y: Float = 0f
+        private set
+
+    /** Metres walked since the previous mark — what the next edge length will be. */
+    private var distanceSinceMark = 0f
+
+    /** Every metre walked this recording, including backtracking. Shown live so the user
+     * can sanity-check the stride estimate against a distance they already know. */
+    var totalDistanceM: Float = 0f
+        private set
+
+    /** Metres since the last mark, for the live readout. */
+    val distanceSinceMarkM: Float get() = distanceSinceMark
+
+    /**
+     * Downsampled breadcrumb of where the user has walked, for the live on-screen map.
+     * Every stride would be far more detail than a 300 px canvas can show, so points are
+     * only kept once the user has moved [PATH_SAMPLE_M] from the last one.
+     */
+    private val path = ArrayList<FloatArray>()
+
+    /** Snapshot of the walked path as (x, y) pairs. */
+    fun pathPoints(): List<FloatArray> = synchronized(path) { path.map { it.copyOf() } }
+
+    /** Snapshot of every recorded place, for drawing and for the UI list. */
+    fun marks(): List<Mark> = marks.values.toList()
+
+    private fun addPathPoint(force: Boolean = false) {
+        synchronized(path) {
+            val last = path.lastOrNull()
+            if (!force && last != null) {
+                val dx = x - last[0]
+                val dy = y - last[1]
+                if (dx * dx + dy * dy < PATH_SAMPLE_M * PATH_SAMPLE_M) return
+            }
+            path.add(floatArrayOf(x, y))
+            // A very long walk must not grow without bound; drop the oldest detail first.
+            if (path.size > MAX_PATH_POINTS) path.removeAt(0)
+        }
+    }
+
+    val isRecording: Boolean get() = recording
+    val markCount: Int get() = marks.size
+
+    /** Names captured so far, for UI display and spoken summaries. */
+    fun markNames(): List<String> = marks.values.map { it.displayName }
+
+    /**
+     * Begins a recording at the user's current position, which becomes (0,0).
+     * [anchorName] is where the route will later be assumed to start — normally the
+     * building entrance, because that is where a returning user actually begins.
+     */
+    fun start(anchorName: String): MarkResult {
+        cancelledSnapshot = null // a fresh walk replaces anything held for undo
+        marks.clear()
+        edges.clear()
+        x = 0f
+        y = 0f
+        distanceSinceMark = 0f
+        totalDistanceM = 0f
+        recording = true
+        lastMarkId = null
+        anchorId = null
+        synchronized(path) { path.clear() }
+        addPathPoint(force = true)
+
+        val result = mark(anchorName)
+        if (result is MarkResult.Added) {
+            anchorId = result.mark.id
+        } else {
+            recording = false
+        }
+        return result
+    }
+
+    /**
+     * Integrates one verified stride. Called for every step while recording; the heading
+     * is relative to the facing captured when recording started.
+     */
+    fun onStep(strideM: Float, headingRad: Float) {
+        if (!recording) return
+        x += strideM * sin(headingRad)
+        y += strideM * cos(headingRad)
+        distanceSinceMark += strideM
+        totalDistanceM += strideM
+        addPathPoint()
+    }
+
+    /**
+     * Records the user's current position as a named place.
+     *
+     * If they are standing within [REVISIT_RADIUS_M] of somewhere already marked, this is
+     * treated as returning to it rather than as a new place: an edge is added instead of a
+     * duplicate node. That is implicit LOOP CLOSURE, and it is what stops a walked circuit
+     * from producing two "kitchen" nodes a metre apart.
+     */
+    fun mark(rawName: String, aliases: List<String> = emptyList()): MarkResult {
+        if (!recording) return MarkResult.Rejected("Recording is not running.")
+
+        val displayName = rawName.trim()
+        if (displayName.isBlank()) return MarkResult.Rejected("That place needs a name.")
+
+        val id = sanitizeId(displayName)
+        if (id.isBlank()) return MarkResult.Rejected("That name can't be used for a place.")
+
+        // Returning to an already-known place, either by name or by position.
+        val existingById = marks[id]
+        val nearest = nearestMark()
+        val revisited = existingById
+            ?: nearest?.takeIf { distanceTo(it) <= REVISIT_RADIUS_M }
+
+        if (revisited != null) {
+            lastMarkId?.let { previous ->
+                if (previous != revisited.id) connect(previous, revisited.id)
+            }
+            // Snap the estimate back onto the known node: the user is physically here, so
+            // this is a free drift correction mid-recording.
+            x = revisited.x
+            y = revisited.y
+            addPathPoint(force = true) // the snap itself is part of the walked shape
+            distanceSinceMark = 0f
+            lastMarkId = revisited.id
+            return MarkResult.Revisited(revisited)
+        }
+
+        val mark = Mark(
+            id = id,
+            displayName = displayName,
+            x = x,
+            y = y,
+            aliases = aliases.map { sanitizeId(it) }.filter { it.isNotBlank() && it != id }
+        )
+        val previous = lastMarkId?.let { marks[it] }
+        marks[id] = mark
+        val walked = distanceSinceMark
+        // What the map will hold: the gap between the two node positions.
+        val straightLine = previous?.let {
+            val dx = mark.x - it.x
+            val dy = mark.y - it.y
+            sqrt(dx * dx + dy * dy)
+        } ?: 0f
+        lastMarkId?.let { connect(it, id) }
+        lastMarkId = id
+        distanceSinceMark = 0f
+        return MarkResult.Added(mark, straightLine, walked)
+    }
+
+    /**
+     * A cancelled recording, kept so it can be put back.
+     *
+     * Discarding is irreversible in a way saving is not: a wrongly-saved map is deleted in
+     * one tap, but a wrongly-discarded walk has to be walked again. Speech recognition is
+     * the least reliable input this app has, so "stop mapping" is held for a moment rather
+     * than acted on destructively.
+     */
+    private class Snapshot(
+        val marks: LinkedHashMap<String, Mark>,
+        val edges: LinkedHashSet<Pair<String, String>>,
+        val path: List<FloatArray>,
+        val anchorId: String?,
+        val lastMarkId: String?,
+        val x: Float,
+        val y: Float,
+        val distanceSinceMark: Float,
+        val totalDistanceM: Float
+    )
+
+    private var cancelledSnapshot: Snapshot? = null
+
+    /** True while a cancelled recording is still recoverable. */
+    val canUndoCancel: Boolean get() = cancelledSnapshot != null
+
+    /**
+     * Puts back the most recently cancelled recording and resumes it.
+     * Returns false when there is nothing to restore.
+     */
+    fun undoCancel(): Boolean {
+        val snap = cancelledSnapshot ?: return false
+        if (recording) return false // a new recording already replaced it
+        marks.clear()
+        marks.putAll(snap.marks)
+        edges.clear()
+        edges.addAll(snap.edges)
+        synchronized(path) {
+            path.clear()
+            path.addAll(snap.path)
+        }
+        anchorId = snap.anchorId
+        lastMarkId = snap.lastMarkId
+        x = snap.x
+        y = snap.y
+        distanceSinceMark = snap.distanceSinceMark
+        totalDistanceM = snap.totalDistanceM
+        recording = true
+        cancelledSnapshot = null
+        return true
+    }
+
+    /** Discards the recording. Recoverable via [undoCancel] until a new one starts. */
+    fun cancel() {
+        if (recording) {
+            cancelledSnapshot = Snapshot(
+                marks = LinkedHashMap(marks),
+                edges = LinkedHashSet(edges),
+                path = synchronized(path) { path.map { it.copyOf() } },
+                anchorId = anchorId,
+                lastMarkId = lastMarkId,
+                x = x,
+                y = y,
+                distanceSinceMark = distanceSinceMark,
+                totalDistanceM = totalDistanceM
+            )
+        }
+        recording = false
+        marks.clear()
+        edges.clear()
+        lastMarkId = null
+        anchorId = null
+        x = 0f
+        y = 0f
+        distanceSinceMark = 0f
+        totalDistanceM = 0f
+        synchronized(path) { path.clear() }
+    }
+
+    /**
+     * Closes the recording and emits map JSON in IndoorMap's schema.
+     *
+     * The result is VALIDATED by constructing a real [IndoorMap] — the same strict check
+     * navigation runs at startup — so a recording that somehow produced a broken graph
+     * fails here, loudly, instead of surfacing as a routing surprise mid-walk.
+     *
+     * @throws IllegalStateException when there is nothing usable to save.
+     * @throws IllegalArgumentException when the produced graph fails validation.
+     */
+    fun finish(): String {
+        check(recording) { "No recording is running." }
+        check(marks.size >= MIN_MARKS) {
+            "A map needs at least $MIN_MARKS places. Walk to another room and mark it."
+        }
+        recording = false
+
+        val json = buildJson()
+        IndoorMap(json) // hard gate: identical validation to navigation's own
+        return json
+    }
+
+    /** Straight-line metres from the live position to [mark]. */
+    private fun distanceTo(mark: Mark): Float {
+        val dx = mark.x - x
+        val dy = mark.y - y
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    private fun nearestMark(): Mark? = marks.values.minByOrNull { distanceTo(it) }
+
+    /** Records a walkable connection. Undirected, so store it one way only. */
+    private fun connect(a: String, b: String) {
+        if (a == b) return
+        if (edges.contains(b to a)) return
+        edges.add(a to b)
+    }
+
+    private fun buildJson(): String {
+        val nodesArray = JSONArray()
+        for (mark in marks.values) {
+            val node = JSONObject()
+                .put("id", mark.id)
+                .put("displayName", mark.displayName)
+                // Rounded to centimetres: dead reckoning is nowhere near precise enough to
+                // justify float noise, and round numbers make a saved map readable.
+                .put("x", Math.round(mark.x * 100.0) / 100.0)
+                .put("y", Math.round(mark.y * 100.0) / 100.0)
+            if (mark.aliases.isNotEmpty()) {
+                node.put("aliases", JSONArray().apply { mark.aliases.forEach { put(it) } })
+            }
+            nodesArray.put(node)
+        }
+
+        val edgesArray = JSONArray()
+        for ((a, b) in edges) {
+            edgesArray.put(JSONArray().put(a).put(b))
+        }
+
+        return JSONObject()
+            .put(
+                "_comment",
+                "Recorded by walking on ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+                    .format(java.util.Date())}. Distances are measured strides, not estimates. " +
+                    "Start navigation standing at ${marks.values.firstOrNull()?.displayName ?: "the start"}, " +
+                    "facing the way you faced when recording began."
+            )
+            .put("nodes", nodesArray)
+            .put("edges", edgesArray)
+            .toString(2)
+    }
+
+    companion object {
+        /** Standing this close to a known place means you are AT it, not somewhere new. */
+        const val REVISIT_RADIUS_M = 1.5f
+
+        /** Anchor plus at least one destination — below that there is nothing to route. */
+        const val MIN_MARKS = 2
+
+        /** Breadcrumb spacing for the live map, in metres. */
+        private const val PATH_SAMPLE_M = 0.4f
+
+        /** Upper bound on retained breadcrumbs, so a long walk can't grow without limit. */
+        private const val MAX_PATH_POINTS = 2000
+
+        /** Voice/UI names → graph ids, matching IndoorMap's uppercase convention. */
+        fun sanitizeId(raw: String): String =
+            raw.trim().uppercase()
+                .replace(Regex("[^A-Z0-9]+"), "_")
+                .trim('_')
+    }
+}

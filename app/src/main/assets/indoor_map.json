@@ -1,0 +1,26 @@
+{
+  "_comment": "Indoor navigable graph for Drishya. Coordinates are meters relative to LOBBY (0,0). Positive Y = forward from the lobby, positive X = right. Edit nodes/edges to match your actual floor plan — this default layout reconstructs the corridor implied by the original hardcoded two-leg router (a single central corridor at x=0 with rooms branching off at each junction). 'hidden' nodes are corridor junctions: real, walkable, but not valid voice/OCR destinations on their own.",
+  "nodes": [
+    { "id": "LOBBY", "displayName": "Lobby", "x": 0.0, "y": 0.0 },
+    { "id": "GARDEN", "displayName": "Garden", "x": 0.0, "y": -6.0 },
+    { "id": "JUNCTION_Y3", "displayName": "Hallway Junction", "x": 0.0, "y": 3.0, "hidden": true },
+    { "id": "DRAWING_ROOM", "displayName": "Drawing Room", "x": 4.0, "y": 3.0, "aliases": ["DRAWING"] },
+    { "id": "JUNCTION_Y5", "displayName": "Hallway Junction", "x": 0.0, "y": 5.0, "hidden": true },
+    { "id": "WASHROOM", "displayName": "Washroom", "x": -3.0, "y": 5.0, "aliases": ["TOILET", "BATHROOM", "RESTROOM"] },
+    { "id": "JUNCTION_Y8", "displayName": "Hallway Junction", "x": 0.0, "y": 8.0, "hidden": true },
+    { "id": "SLEEPING_ROOM", "displayName": "Sleeping Room", "x": 4.0, "y": 8.0, "aliases": ["BEDROOM"] },
+    { "id": "JUNCTION_Y10", "displayName": "Hallway Junction", "x": 0.0, "y": 10.0, "hidden": true },
+    { "id": "STAIRS", "displayName": "Stairs", "x": -4.0, "y": 10.0 }
+  ],
+  "edges": [
+    ["LOBBY", "GARDEN"],
+    ["LOBBY", "JUNCTION_Y3"],
+    ["JUNCTION_Y3", "DRAWING_ROOM"],
+    ["JUNCTION_Y3", "JUNCTION_Y5"],
+    ["JUNCTION_Y5", "WASHROOM"],
+    ["JUNCTION_Y5", "JUNCTION_Y8"],
+    ["JUNCTION_Y8", "SLEEPING_ROOM"],
+    ["JUNCTION_Y8", "JUNCTION_Y10"],
+    ["JUNCTION_Y10", "STAIRS"]
+  ]
+}
