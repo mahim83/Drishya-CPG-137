@@ -311,6 +311,77 @@ class MapRecorderTest {
         assertEquals(6f, added.walkedFromPreviousM, 0.01f)
     }
 
+    /**
+     * A recorded map has to be as NAVIGABLE as the hand-built demo map, which models its
+     * corridor with hidden junction nodes. Marks alone give a straight edge between two
+     * rooms, so a walk that goes down a hallway and turns left would be stored as a diagonal
+     * through the walls — and guidance would say "walk straight" at someone who must turn.
+     */
+    @Test
+    fun `a corridor that bends is stored as a bend, not a diagonal`() {
+        recorder.start("Entrance")
+        walk(15, north) // 9 m down the hallway
+        walk(15, east)  // turn left, 9 m to the room
+        recorder.mark("Kitchen")
+
+        val map = IndoorMap(recorder.finish())
+
+        // The corner survives as a hidden waypoint, so the graph follows the walk.
+        val hidden = map.nodes.values.filter { it.hidden }
+        assertEquals(1, hidden.size)
+        val corner = hidden.first()
+        assertEquals(9f, corner.y, 1.6f)
+        assertEquals(0f, corner.x, 1.6f)
+
+        // Kitchen is NOT wired straight to Entrance — the route goes via the corner.
+        assertFalse(
+            "a bending walk must not become a straight edge",
+            map.adjacency["ENTRANCE"]?.contains("KITCHEN") == true
+        )
+    }
+
+    @Test
+    fun `a straight corridor adds no waypoints at all`() {
+        recorder.start("Entrance")
+        walk(20, north)
+        recorder.mark("Kitchen")
+
+        val map = IndoorMap(recorder.finish())
+        assertTrue(
+            "dead-reckoning wander must not fabricate corners",
+            map.nodes.values.none { it.hidden }
+        )
+        assertTrue(map.adjacency["ENTRANCE"]?.contains("KITCHEN") == true)
+    }
+
+    @Test
+    fun `waypoints stay out of the spoken destination list`() {
+        recorder.start("Entrance")
+        walk(15, north)
+        walk(15, east)
+        recorder.mark("Kitchen")
+
+        val map = IndoorMap(recorder.finish())
+        // Nobody wants to be offered "corner 3" as a place to go.
+        assertTrue(map.nodes.values.filter { !it.hidden }.map { it.id }
+            .containsAll(listOf("ENTRANCE", "KITCHEN")))
+        assertEquals(2, map.nodes.values.count { !it.hidden })
+    }
+
+    @Test
+    fun `a map with waypoints is still fully connected`() {
+        recorder.start("Entrance")
+        walk(12, north); walk(12, east)
+        recorder.mark("Kitchen")
+        walk(12, north); walk(12, (-PI / 2).toFloat())
+        recorder.mark("Washroom")
+
+        // IndoorMap's constructor rejects disconnected graphs, so this passing IS the check.
+        val map = IndoorMap(recorder.finish())
+        assertTrue(map.nodes.values.count { it.hidden } >= 2)
+        assertEquals(3, map.nodes.values.count { !it.hidden })
+    }
+
     @Test
     fun `spoken names become valid graph ids`() {
         assertEquals("SLEEPING_ROOM", MapRecorder.sanitizeId("sleeping room"))

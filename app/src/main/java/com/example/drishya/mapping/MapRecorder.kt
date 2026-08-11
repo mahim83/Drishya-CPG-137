@@ -69,6 +69,23 @@ class MapRecorder {
     /** Walked connections between mark ids, in the order they were created. */
     private val edges = LinkedHashSet<Pair<String, String>>()
 
+    /**
+     * One walked leg between two marks, with the breadcrumbs actually covered.
+     *
+     * Keeping the shape is what makes a recorded map navigable rather than merely correct.
+     * Marks alone give a straight edge between two rooms, so a route that really goes down
+     * a corridor and turns left is stored as a diagonal through the walls — and guidance
+     * then says "walk straight 12 metres" at someone who needs to turn. The bundled demo
+     * map avoids this with hand-placed hidden junction nodes; this recovers the same thing
+     * from the walk itself.
+     */
+    private class Leg(val from: String, val to: String, val points: List<FloatArray>)
+
+    private val legs = ArrayList<Leg>()
+
+    /** Where in [path] the current leg began. */
+    private var pathIndexAtLastMark = 0
+
     private var recording = false
     private var anchorId: String? = null
     private var lastMarkId: String? = null
@@ -133,6 +150,8 @@ class MapRecorder {
         cancelledSnapshot = null // a fresh walk replaces anything held for undo
         marks.clear()
         edges.clear()
+        legs.clear()
+        pathIndexAtLastMark = 0
         x = 0f
         y = 0f
         distanceSinceMark = 0f
@@ -190,13 +209,17 @@ class MapRecorder {
 
         if (revisited != null) {
             lastMarkId?.let { previous ->
-                if (previous != revisited.id) connect(previous, revisited.id)
+                if (previous != revisited.id) {
+                    captureLeg(previous, revisited.id)
+                    connect(previous, revisited.id)
+                }
             }
             // Snap the estimate back onto the known node: the user is physically here, so
             // this is a free drift correction mid-recording.
             x = revisited.x
             y = revisited.y
             addPathPoint(force = true) // the snap itself is part of the walked shape
+            pathIndexAtLastMark = synchronized(path) { path.size }
             distanceSinceMark = 0f
             lastMarkId = revisited.id
             return MarkResult.Revisited(revisited)
@@ -218,8 +241,12 @@ class MapRecorder {
             val dy = mark.y - it.y
             sqrt(dx * dx + dy * dy)
         } ?: 0f
-        lastMarkId?.let { connect(it, id) }
+        lastMarkId?.let {
+            captureLeg(it, id)
+            connect(it, id)
+        }
         lastMarkId = id
+        pathIndexAtLastMark = synchronized(path) { path.size }
         distanceSinceMark = 0f
         return MarkResult.Added(mark, straightLine, walked)
     }
@@ -333,6 +360,80 @@ class MapRecorder {
 
     private fun nearestMark(): Mark? = marks.values.minByOrNull { distanceTo(it) }
 
+    /** Stores the breadcrumbs walked since the last mark as this leg's shape. */
+    private fun captureLeg(from: String, to: String) {
+        val slice = synchronized(path) {
+            if (pathIndexAtLastMark >= path.size) emptyList()
+            else path.subList(pathIndexAtLastMark, path.size).map { it.copyOf() }
+        }
+        legs.add(Leg(from, to, slice))
+    }
+
+    /**
+     * Reduces a walked leg to its CORNERS.
+     *
+     * Ramer–Douglas–Peucker: keep the point furthest from the straight line between the
+     * ends, recurse on both halves, and discard anything closer than the tolerance. A
+     * straight corridor collapses to nothing — no waypoints, one edge, exactly as before —
+     * while an L-shaped walk keeps the bend that makes it an L.
+     *
+     * Working from the walk rather than from a turn-angle threshold matters because dead
+     * reckoning wanders: a real corridor is never a perfectly straight line of samples, and
+     * a per-step angle test would emit a "corner" every time the heading wobbled.
+     */
+    private fun simplify(points: List<FloatArray>, toleranceM: Float): List<FloatArray> {
+        if (points.size < 3) return points
+        val keep = BooleanArray(points.size)
+        keep[0] = true
+        keep[points.size - 1] = true
+        simplifyRange(points, 0, points.size - 1, toleranceM, keep)
+        return points.filterIndexed { index, _ -> keep[index] }
+    }
+
+    private fun simplifyRange(
+        points: List<FloatArray>,
+        first: Int,
+        last: Int,
+        toleranceM: Float,
+        keep: BooleanArray
+    ) {
+        if (last <= first + 1) return
+        var worstIndex = -1
+        var worstDistance = 0f
+        for (i in first + 1 until last) {
+            val d = perpendicularDistance(points[i], points[first], points[last])
+            if (d > worstDistance) {
+                worstDistance = d
+                worstIndex = i
+            }
+        }
+        if (worstDistance <= toleranceM || worstIndex < 0) return
+        keep[worstIndex] = true
+        simplifyRange(points, first, worstIndex, toleranceM, keep)
+        simplifyRange(points, worstIndex, last, toleranceM, keep)
+    }
+
+    private fun perpendicularDistance(p: FloatArray, a: FloatArray, b: FloatArray): Float {
+        val abx = b[0] - a[0]
+        val aby = b[1] - a[1]
+        val lenSq = abx * abx + aby * aby
+        if (lenSq <= 1e-6f) {
+            val dx = p[0] - a[0]
+            val dy = p[1] - a[1]
+            return sqrt(dx * dx + dy * dy)
+        }
+        val t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / lenSq).coerceIn(0f, 1f)
+        val dx = p[0] - (a[0] + t * abx)
+        val dy = p[1] - (a[1] + t * aby)
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    private fun distanceBetween(a: FloatArray, bx: Float, by: Float): Float {
+        val dx = a[0] - bx
+        val dy = a[1] - by
+        return sqrt(dx * dx + dy * dy)
+    }
+
     /** Records a walkable connection. Undirected, so store it one way only. */
     private fun connect(a: String, b: String) {
         if (a == b) return
@@ -356,9 +457,60 @@ class MapRecorder {
             nodesArray.put(node)
         }
 
+        // ── Corridor shape ──
+        // Each leg's corners become HIDDEN waypoint nodes chained between its two marks,
+        // so a route that bends is stored as a bend. Hidden keeps them out of the spoken
+        // destination list — nobody wants to be offered "corner 3" as a place to go — while
+        // the router still uses them for bearings, turn instructions and progress.
         val edgesArray = JSONArray()
-        for ((a, b) in edges) {
+        val emitted = HashSet<Pair<String, String>>()
+        var waypointCount = 0
+
+        fun addEdge(a: String, b: String) {
+            if (a == b) return
+            // Undirected: an edge already stored either way round is the same connection.
+            if (emitted.contains(a to b) || emitted.contains(b to a)) return
+            emitted.add(a to b)
             edgesArray.put(JSONArray().put(a).put(b))
+        }
+
+        val legged = HashSet<Pair<String, String>>()
+        for (leg in legs) {
+            val from = marks[leg.from] ?: continue
+            val to = marks[leg.to] ?: continue
+            legged.add(leg.from to leg.to)
+
+            val corners = simplify(leg.points, SIMPLIFY_TOLERANCE_M)
+                // The endpoints are the marks themselves; anything hugging them adds a node
+                // without adding shape.
+                .filter {
+                    distanceBetween(it, from.x, from.y) > WAYPOINT_MIN_GAP_M &&
+                        distanceBetween(it, to.x, to.y) > WAYPOINT_MIN_GAP_M
+                }
+                .take(MAX_WAYPOINTS_PER_LEG)
+
+            var previous = leg.from
+            for (corner in corners) {
+                val id = "WAY_${++waypointCount}"
+                nodesArray.put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("displayName", "Corner")
+                        .put("x", Math.round(corner[0] * 100.0) / 100.0)
+                        .put("y", Math.round(corner[1] * 100.0) / 100.0)
+                        .put("hidden", true)
+                )
+                addEdge(previous, id)
+                previous = id
+            }
+            addEdge(previous, leg.to)
+        }
+
+        // Any connection without a recorded leg (loop closures back to an earlier mark)
+        // still needs its direct edge, or the graph loses the shortcut the user walked.
+        for ((a, b) in edges) {
+            if (a to b in legged) continue
+            addEdge(a, b)
         }
 
         return JSONObject()
@@ -383,6 +535,19 @@ class MapRecorder {
 
         /** Breadcrumb spacing for the live map, in metres. */
         private const val PATH_SAMPLE_M = 0.4f
+
+        /**
+         * How far a walked point must sit off the straight line before it counts as a
+         * corner. Set above the wander of dead reckoning down a straight corridor, so an
+         * ordinary hallway produces no waypoints at all and only real turns survive.
+         */
+        private const val SIMPLIFY_TOLERANCE_M = 1.5f
+
+        /** A corner this close to a mark adds a node without adding shape. */
+        private const val WAYPOINT_MIN_GAP_M = 1.0f
+
+        /** Guards against a wandering recording burying one leg in waypoints. */
+        private const val MAX_WAYPOINTS_PER_LEG = 8
 
         /** Upper bound on retained breadcrumbs, so a long walk can't grow without limit. */
         private const val MAX_PATH_POINTS = 2000
