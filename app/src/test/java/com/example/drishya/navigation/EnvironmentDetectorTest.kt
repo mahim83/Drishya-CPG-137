@@ -15,6 +15,14 @@ class EnvironmentDetectorTest {
 
     private val detector = EnvironmentDetector()
 
+    // Derived from the detector's own constants, so tuning the thresholds retunes these
+    // tests instead of breaking them. The last round of tuning broke nine at once.
+    private val votes = EnvironmentDetector.REQUIRED_VOTES
+    private val clearSky = EnvironmentDetector.OUTDOOR_ACCURACY_M - 5f
+    private val deepIndoors = EnvironmentDetector.INDOOR_ACCURACY_M + 15f
+    private val doorway =
+        (EnvironmentDetector.OUTDOOR_ACCURACY_M + EnvironmentDetector.INDOOR_ACCURACY_M) / 2f
+
     private fun feed(times: Int, accuracyM: Float): Environment? {
         var last: Environment? = null
         repeat(times) { detector.noteFix(accuracyM)?.let { last = it } }
@@ -28,56 +36,54 @@ class EnvironmentDetectorTest {
 
     @Test
     fun `sustained good accuracy means outdoors`() {
-        assertEquals(Environment.OUTDOOR, feed(3, 8f))
+        assertEquals(Environment.OUTDOOR, feed(votes, clearSky))
     }
 
     @Test
     fun `sustained poor accuracy means indoors`() {
-        assertEquals(Environment.INDOOR, feed(3, 60f))
+        assertEquals(Environment.INDOOR, feed(votes, deepIndoors))
     }
 
     @Test
     fun `no fix at all counts as indoors`() {
-        assertEquals(Environment.INDOOR, feed(3, EnvironmentDetector.NO_FIX_ACCURACY_M))
+        assertEquals(Environment.INDOOR, feed(votes, EnvironmentDetector.NO_FIX_ACCURACY_M))
     }
 
     @Test
     fun `one good fix is not enough to switch`() {
-        feed(3, 60f) // settle indoors
-        assertNull("a single lucky fix must not flip the mode", detector.noteFix(5f))
+        feed(votes, deepIndoors) // settle indoors
+        assertNull("a single lucky fix must not flip the mode", detector.noteFix(clearSky))
         assertEquals(Environment.INDOOR, detector.environment)
     }
 
     @Test
     fun `a run of good fixes broken by a bad one has to start over`() {
-        detector.noteFix(5f)
-        detector.noteFix(5f)
-        detector.noteFix(60f) // resets the outdoor tally
-        assertNull(detector.noteFix(5f))
-        assertNull(detector.noteFix(5f))
-        // Only the third consecutive good fix decides.
-        assertEquals(Environment.OUTDOOR, detector.noteFix(5f))
+        repeat(votes - 1) { detector.noteFix(clearSky) }
+        detector.noteFix(deepIndoors) // resets the outdoor tally
+        repeat(votes - 1) { assertNull(detector.noteFix(clearSky)) }
+        // Only the final consecutive good fix decides.
+        assertEquals(Environment.OUTDOOR, detector.noteFix(clearSky))
     }
 
     @Test
     fun `standing in a doorway does not oscillate`() {
-        feed(3, 8f) // outdoors
+        feed(votes, clearSky) // outdoors
         // Readings in the hysteresis band change nothing, however many arrive.
-        repeat(20) { assertNull(detector.noteFix(30f)) }
+        repeat(20) { assertNull(detector.noteFix(doorway)) }
         assertEquals(Environment.OUTDOOR, detector.environment)
     }
 
     @Test
     fun `a change is reported once, not on every fix`() {
-        assertEquals(Environment.OUTDOOR, feed(3, 8f))
+        assertEquals(Environment.OUTDOOR, feed(votes, clearSky))
         // Already outdoors: more good fixes are not a new transition to announce.
-        repeat(5) { assertNull(detector.noteFix(8f)) }
+        repeat(5) { assertNull(detector.noteFix(clearSky)) }
     }
 
     @Test
     fun `going inside after being outside is detected`() {
-        feed(3, 8f)
-        assertEquals(Environment.INDOOR, feed(3, 80f))
+        feed(votes, clearSky)
+        assertEquals(Environment.INDOOR, feed(votes, deepIndoors))
     }
 
     // ── The user always wins ──
@@ -86,7 +92,7 @@ class EnvironmentDetectorTest {
     fun `a manual override freezes automatic switching`() {
         detector.override(Environment.INDOOR)
         assertTrue(detector.isManuallyOverridden)
-        repeat(10) { assertNull(detector.noteFix(4f)) }
+        repeat(10) { assertNull(detector.noteFix(clearSky)) }
         assertEquals(Environment.INDOOR, detector.environment)
     }
 
@@ -96,14 +102,13 @@ class EnvironmentDetectorTest {
         detector.clearOverride()
         assertFalse(detector.isManuallyOverridden)
         // Needs a fresh run of evidence; the pre-override tally must not carry over.
-        assertNull(detector.noteFix(4f))
-        assertNull(detector.noteFix(4f))
-        assertEquals(Environment.OUTDOOR, detector.noteFix(4f))
+        repeat(votes - 1) { assertNull(detector.noteFix(clearSky)) }
+        assertEquals(Environment.OUTDOOR, detector.noteFix(clearSky))
     }
 
     @Test
     fun `reset returns to knowing nothing`() {
-        feed(3, 8f)
+        feed(votes, clearSky)
         detector.reset()
         assertEquals(Environment.UNKNOWN, detector.environment)
         assertFalse(detector.isManuallyOverridden)

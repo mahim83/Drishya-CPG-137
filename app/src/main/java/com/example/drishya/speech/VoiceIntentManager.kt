@@ -63,12 +63,26 @@ class VoiceIntentManager(private val context: Context) {
     private var beepStreamsMuted = false
     private val beepStreams = intArrayOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_NOTIFICATION)
 
+    /**
+     * Mutes the tone streams, re-applying if the mute has drifted.
+     *
+     * The flag records INTENT, never truth. Anything else on the phone can unmute these
+     * streams underneath us — most reliably the user's own volume-down press, which this
+     * app forwards to STREAM_MUSIC as a normal volume change. The old version early-returned
+     * whenever the flag said "already muted", so once the real mute was lost it was never
+     * re-applied and every recogniser tone escaped from then on: a beep every few seconds,
+     * for the rest of the session, which is exactly what was reported.
+     *
+     * Checking the actual stream state each time makes it self-healing — a lost mute comes
+     * back on the next passive re-arm, a second or two later.
+     */
     fun muteRecognizerBeep() {
-        if (beepStreamsMuted) return
         beepStreamsMuted = true
         for (stream in beepStreams) {
             try {
-                audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                if (!audioManager.isStreamMute(stream)) {
+                    audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                }
             } catch (e: Exception) {
                 Log.w("VoiceIntentManager", "Could not mute stream $stream: ${e.message}")
             }
@@ -76,11 +90,12 @@ class VoiceIntentManager(private val context: Context) {
     }
 
     fun unmuteRecognizerBeep() {
-        if (!beepStreamsMuted) return
         beepStreamsMuted = false
         for (stream in beepStreams) {
             try {
-                audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+                if (audioManager.isStreamMute(stream)) {
+                    audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+                }
             } catch (e: Exception) {
                 Log.w("VoiceIntentManager", "Could not unmute stream $stream: ${e.message}")
             }
@@ -211,7 +226,11 @@ class VoiceIntentManager(private val context: Context) {
                 // Hindi ("baat hai bhai"), so commands never matched anything.
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, RECOGNIZER_LOCALE)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, RECOGNIZER_LOCALE)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                // Deliberately NOT setting EXTRA_PREFER_OFFLINE. Forcing online recognition
+                // put a network round trip inside a loop that re-arms every few seconds, in
+                // an app whose whole point is working in corridors and stairwells. Letting
+                // the system choose keeps the on-device model available when there's no
+                // signal, which is when navigation matters most.
                 // Several hypotheses, not one. The top result is often a near-miss of a
                 // command ("start napping") while the right words sit second — matching
                 // across all of them is the cheapest accuracy win available here.

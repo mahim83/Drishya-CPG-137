@@ -98,15 +98,21 @@ class EnvironmentDetector {
 
     companion object {
         /** At least this good ⇒ counts as a vote for open sky. */
-        const val OUTDOOR_ACCURACY_M = 20f
+        const val OUTDOOR_ACCURACY_M = 15f
 
-        /** This bad (or no fix) ⇒ counts as a vote for indoors. The gap between the two
-         * IS the hysteresis: readings inside it change nothing. */
-        const val INDOOR_ACCURACY_M = 40f
+        /**
+         * This bad (or no fix) ⇒ counts as a vote for indoors.
+         *
+         * The gap between the two bars IS the hysteresis, and it was widened after the
+         * field reported the mode flipping repeatedly: sitting near a window, accuracy
+         * wanders across a narrow band all day, and every crossing was a state change.
+         * Readings between 15 m and 45 m now decide nothing at all.
+         */
+        const val INDOOR_ACCURACY_M = 45f
 
         /** Consecutive agreeing fixes needed to switch. At a 5 s location cadence this is
-         * roughly fifteen seconds of consistent evidence. */
-        const val REQUIRED_VOTES = 3
+         * roughly twenty seconds of consistent evidence before the mode moves. */
+        const val REQUIRED_VOTES = 4
 
         /** Stand-in accuracy for "no fix at all". */
         const val NO_FIX_ACCURACY_M = 9999f

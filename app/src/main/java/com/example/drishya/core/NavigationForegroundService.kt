@@ -963,19 +963,16 @@ class NavigationForegroundService : LifecycleService() {
 
         if (announce) {
             firebaseManager.addLog("SYSTEM", "Environment switched to $mapped")
-            // When a journey is being handed over, its own line already says where they
-            // are AND what happens next — a generic "you're outside" first would just be
-            // noise in front of it.
-            if (!handedOff) {
-                when (mapped) {
-                    DrishyaState.Environment.OUTDOOR ->
-                        speakerManager.speak("You're outside. Outdoor navigation is ready.", SpeechClass.PROGRESS)
-                    DrishyaState.Environment.INDOOR ->
-                        speakerManager.speak("You're indoors. Indoor navigation is ready.", SpeechClass.PROGRESS)
-                    else -> {}
-                }
-            }
         }
+        // The routine "you're outside, outdoor navigation is ready" is GONE. It told the
+        // user nothing they could act on, and near a window or a doorway GPS accuracy
+        // wanders across the thresholds, so it repeated — which is how a status line
+        // becomes nagging. The switch still happens silently; the only time the change is
+        // worth saying out loud is when it actually starts something, and the handoff line
+        // below says that itself ("You're outside. Now heading to City Pharmacy.").
+        //
+        // The mode is still available on demand: the WALK tab shows it, and "which way am
+        // I facing" answers from it.
         perform(handoff)
     }
 
