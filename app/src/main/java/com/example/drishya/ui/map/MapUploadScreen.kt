@@ -472,15 +472,61 @@ fun RenderMapTab(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                RecorderStep(1, "Stand where you normally come in, facing into the building.", palette)
-                RecorderStep(2, "Trigger the mic (long-press volume down) and say “start mapping”.", palette)
-                RecorderStep(3, "Walk to each place and say “mark kitchen”, “mark washroom”…", palette)
-                RecorderStep(4, "Say “finish mapping”. It saves and becomes your active map.", palette)
+                SectionLabel(text = "HOW TO RECORD", palette = palette)
+                RecorderStep(
+                    1,
+                    "Hold the phone flat against your chest, screen facing out. " +
+                        "Direction comes from the phone, so swinging it in your hand blurs every turn.",
+                    palette
+                )
+                RecorderStep(
+                    2,
+                    "Stand where you normally come in, facing into the building. " +
+                        "That spot becomes the Entrance — you don't name it yourself.",
+                    palette
+                )
+                RecorderStep(
+                    3,
+                    "Tap “Start recording here”, or trigger the mic and say “start mapping”.",
+                    palette
+                )
+                RecorderStep(
+                    4,
+                    "Walk to each place at a normal pace, stop, then say “mark kitchen”. " +
+                        "No wake word is needed once recording has started.",
+                    palette
+                )
+                RecorderStep(
+                    5,
+                    "Listen to the distance it reads back. If it says 4 metres where you " +
+                        "walked 7, the stride estimate is off and the walk is worth redoing.",
+                    palette
+                )
+                RecorderStep(
+                    6,
+                    "Walk back to a place you already marked and name it again. " +
+                        "That closes the loop and cancels the drift built up along the way.",
+                    palette
+                )
+                RecorderStep(
+                    7,
+                    "Say “finish mapping”, or tap Finish & save. It becomes your active map.",
+                    palette
+                )
             }
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "Tip: walking back to a place you already marked closes the loop and " +
-                    "corrects any drift, so a round trip records a better map than a one-way walk.",
+                text = "Turns are recorded for you — walk the corridor as you normally would and " +
+                    "its corners are kept, so guidance can tell you where to turn instead of " +
+                    "sending you diagonally through a wall.",
+                color = textSecondary,
+                fontSize = 11.sp,
+                lineHeight = 16.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "“Stop mapping” and “finish mapping” both SAVE. Only “discard mapping” " +
+                    "throws the walk away — and “undo” brings it back if that was a mistake.",
                 color = textSecondary,
                 fontSize = 11.sp,
                 lineHeight = 16.sp
@@ -495,6 +541,63 @@ fun RenderMapTab(
             title = "Create from a floor plan",
             subtitle = "One photo per floor. Rooms are read from their printed labels."
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.surfaceSubtle)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                SectionLabel(text = "HOW TO CREATE", palette = palette)
+                RecorderStep(
+                    1,
+                    "Find a printed floor plan — a fire-escape board, a lobby directory, " +
+                        "or a builder's drawing.",
+                    palette
+                )
+                RecorderStep(
+                    2,
+                    "Photograph it straight on, filling the frame, with the room labels " +
+                        "readable. Angled or blurred labels are the usual reason this fails.",
+                    palette
+                )
+                RecorderStep(
+                    3,
+                    "Tap the box below to choose the photo, then Compile. " +
+                        "The AI reads the rooms and the corridors joining them.",
+                    palette
+                )
+                RecorderStep(
+                    4,
+                    "Check the result: it lists the places it found and any it skipped for " +
+                        "not connecting to anything.",
+                    palette
+                )
+                RecorderStep(
+                    5,
+                    "Open “View map + floor plan” on the saved entry and compare the drawing " +
+                        "with your photo. That is the only way to catch a misread plan.",
+                    palette
+                )
+                RecorderStep(
+                    6,
+                    "Walk the main route once to check the distances. They are proportions " +
+                        "the AI inferred from the drawing, not measurements.",
+                    palette
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Needs a printed plan and a working connection. Recording by walking " +
+                    "needs neither, and its distances are your own measured strides — so for " +
+                    "a home, walk it instead.",
+                color = textSecondary,
+                fontSize = 11.sp,
+                lineHeight = 16.sp
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+
             val bmp = previewBitmap
             Box(
                 modifier = Modifier
