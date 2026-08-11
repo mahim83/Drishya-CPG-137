@@ -58,6 +58,10 @@ class NavigationEngine(
     /** The planned path, used to notice the user has left it (see checkOffRoute). */
     private var outdoorPath: List<OutdoorRouteProvider.RoutePoint> = emptyList()
 
+    /** The fetched route's own figures, used to scale the ETA as distance falls. */
+    private var routeTotalM = 0f
+    private var routeTotalSeconds = 0
+
     /** Consecutive GPS fixes seen off the path; one bad fix is never enough to act on. */
     private var offRouteFixes = 0
     private var lastRerouteAtMs = 0L
@@ -87,10 +91,13 @@ class NavigationEngine(
     private val OFF_ROUTE_THRESHOLD_M = 30.0f
 
     /** Consecutive off-path fixes required — one multipath spike must never reroute. */
-    private val OFF_ROUTE_CONSECUTIVE_FIXES = 3
+    private val OFF_ROUTE_CONSECUTIVE_FIXES = 2
 
     /** Minimum gap between reroutes, so a genuinely lost user isn't buried in re-planning. */
-    private val REROUTE_COOLDOWN_MS = 20_000L
+    private val REROUTE_COOLDOWN_MS = 12_000L
+
+    /** Metres per degree of latitude; longitude is scaled by cos(latitude). */
+    private val METRES_PER_DEGREE = 111_320.0
 
     // Tracks the last distance announced to the user to prevent continuous audio description overload
     private var lastAnnouncedDistance: Float = -1f
@@ -197,6 +204,10 @@ class NavigationEngine(
         // rhythm and overall-progress signal.
         announceOutdoorManeuvers(latitude, longitude)
 
+        // Count the route DOWN as they walk it. Without this the distance and ETA stayed
+        // at whatever the route was when it was fetched, for the entire journey.
+        updateRouteProgress(latitude, longitude)
+
         // Walked off the planned footpath? Re-plan from the real position.
         checkOffRoute(latitude, longitude)
 
@@ -252,6 +263,8 @@ class NavigationEngine(
             outdoorStepIndex = 0
             maneuverStage.clear()
             lastOutdoorSpeechMs = System.currentTimeMillis()
+            routeTotalM = route.totalDistanceM
+            routeTotalSeconds = route.durationSeconds
             // Mirror the route for the map screen to draw.
             DrishyaState.updateOutdoorRoute(
                 path = route.path.map { it.lat to it.lng },
@@ -468,6 +481,19 @@ class NavigationEngine(
         fetchOutdoorRoute()
     }
 
+    /**
+     * Refreshes the remaining distance and arrival estimate from where the user actually is.
+     * The ETA is scaled by how much of the route is left rather than recomputed, so it keeps
+     * the routing service's own view of walking pace for this particular path.
+     */
+    private fun updateRouteProgress(latitude: Double, longitude: Double) {
+        val remaining = remainingAlongRoute(latitude, longitude) ?: return
+        val eta = if (routeTotalM > 0f) {
+            (routeTotalSeconds * (remaining / routeTotalM)).roundToInt().coerceAtLeast(0)
+        } else 0
+        DrishyaState.updateOutdoorProgress(remaining, eta)
+    }
+
     /** Shortest distance in metres from a point to the route path (any segment). */
     private fun distanceToPathMetres(
         lat: Double,
@@ -481,6 +507,89 @@ class NavigationEngine(
             if (d < best) best = d
         }
         return best
+    }
+
+    /**
+     * How much of the route is actually left, measured ALONG the path from where the user
+     * is now.
+     *
+     * The figure shown and spoken used to be the route's total length, captured once when
+     * the route was fetched and then never touched — so "1.2 kilometers to go" stayed
+     * 1.2 kilometres the whole way there, and asking "how far" after ten minutes of walking
+     * gave the same answer as at the front door.
+     *
+     * This snaps the user onto the nearest point of the polyline and sums what remains from
+     * there: the tail of the segment they are on, plus every segment after it. Straight-line
+     * distance to the destination would be a different and smaller number, and would tell
+     * someone walking a bend that they were nearly there.
+     */
+    private fun remainingAlongRoute(lat: Double, lng: Double): Float? {
+        val path = outdoorPath
+        if (path.size < 2) return null
+
+        var bestDistance = Float.MAX_VALUE
+        var bestIndex = -1
+        var bestT = 0.0
+
+        for (i in 0 until path.size - 1) {
+            val t = projectionOnSegment(lat, lng, path[i], path[i + 1])
+            val d = distanceToProjection(lat, lng, path[i], path[i + 1], t)
+            if (d < bestDistance) {
+                bestDistance = d
+                bestIndex = i
+                bestT = t
+            }
+        }
+        if (bestIndex < 0) return null
+
+        var remaining = segmentLengthMetres(path[bestIndex], path[bestIndex + 1]) * (1.0 - bestT)
+        for (i in bestIndex + 1 until path.size - 1) {
+            remaining += segmentLengthMetres(path[i], path[i + 1])
+        }
+        return remaining.toFloat()
+    }
+
+    /** Where along [a]→[b] the point projects, clamped to the segment (0 = a, 1 = b). */
+    private fun projectionOnSegment(
+        lat: Double,
+        lng: Double,
+        a: OutdoorRouteProvider.RoutePoint,
+        b: OutdoorRouteProvider.RoutePoint
+    ): Double {
+        val lngScale = METRES_PER_DEGREE * kotlin.math.cos(Math.toRadians(lat))
+        val px = (lng - a.lng) * lngScale
+        val py = (lat - a.lat) * METRES_PER_DEGREE
+        val bx = (b.lng - a.lng) * lngScale
+        val by = (b.lat - a.lat) * METRES_PER_DEGREE
+        val lenSq = bx * bx + by * by
+        return if (lenSq <= 0.0) 0.0 else ((px * bx + py * by) / lenSq).coerceIn(0.0, 1.0)
+    }
+
+    private fun distanceToProjection(
+        lat: Double,
+        lng: Double,
+        a: OutdoorRouteProvider.RoutePoint,
+        b: OutdoorRouteProvider.RoutePoint,
+        t: Double
+    ): Float {
+        val lngScale = METRES_PER_DEGREE * kotlin.math.cos(Math.toRadians(lat))
+        val px = (lng - a.lng) * lngScale
+        val py = (lat - a.lat) * METRES_PER_DEGREE
+        val bx = (b.lng - a.lng) * lngScale
+        val by = (b.lat - a.lat) * METRES_PER_DEGREE
+        val dx = px - t * bx
+        val dy = py - t * by
+        return kotlin.math.sqrt(dx * dx + dy * dy).toFloat()
+    }
+
+    private fun segmentLengthMetres(
+        a: OutdoorRouteProvider.RoutePoint,
+        b: OutdoorRouteProvider.RoutePoint
+    ): Double {
+        val lngScale = METRES_PER_DEGREE * kotlin.math.cos(Math.toRadians(a.lat))
+        val dx = (b.lng - a.lng) * lngScale
+        val dy = (b.lat - a.lat) * METRES_PER_DEGREE
+        return kotlin.math.sqrt(dx * dx + dy * dy)
     }
 
     /**

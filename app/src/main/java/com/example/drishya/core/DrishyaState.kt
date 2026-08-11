@@ -291,6 +291,17 @@ object DrishyaState {
         destinationLatLng = destinationAt
     }
 
+    /**
+     * Counts the route down as the user walks it. Separate from [updateOutdoorRoute],
+     * which only runs when a route is fetched — the remaining distance has to change on
+     * every fix, or the figure the user hears is whatever it was at the front door.
+     */
+    @Synchronized
+    fun updateOutdoorProgress(remainingM: Float, etaSeconds: Int) {
+        routeRemainingM = remainingM
+        routeEtaSeconds = etaSeconds
+    }
+
     @Synchronized
     fun updateNextManeuver(text: String, distanceM: Float) {
         nextManeuver = text
