@@ -549,6 +549,12 @@ class NavigationForegroundService : LifecycleService() {
             return
         }
 
+        // "next option" retargets the journey; it speaks its own confirmation.
+        if (classifiedToken == "NEXT_OPTION") {
+            handleNextOption()
+            return
+        }
+
         // "what's nearby" resolves asynchronously and speaks its own list.
         if (classifiedToken == "NEARBY") {
             speakNearbyPlaces()
@@ -883,6 +889,33 @@ class NavigationForegroundService : LifecycleService() {
             "$spoken. Say the number to go there.",
             SpeechClass.INSTRUCTION
         )
+    }
+
+    /**
+     * Moves to the next-nearest candidate for the place last asked for.
+     *
+     * This is what makes "go to the nearest one automatically" safe. Picking silently would
+     * otherwise be irreversible without repeating the whole request, and the nearest
+     * pharmacy is not always the one someone means.
+     */
+    private fun handleNextOption() {
+        val fresh = System.currentTimeMillis() - offeredAtMs <= OFFER_VALID_MS
+        val current = DrishyaState.destinationName
+        val remaining = if (fresh) offeredPlaces.filter { !it.name.equals(current, true) } else emptyList()
+
+        if (remaining.isEmpty()) {
+            speakerManager.speak(
+                "I don't have another option for that. Say the place again to search once more.",
+                SpeechClass.INSTRUCTION
+            )
+            return
+        }
+        val next = remaining.first()
+        // Drop it from the pool so repeating the command keeps moving down the list.
+        offeredPlaces = offeredPlaces.filter { !it.name.equals(next.name, true) }
+        val away = next.distanceM?.let { ", ${it.roundToInt()} meters away" } ?: ""
+        speakerManager.speak("Going to ${next.name}$away instead.", SpeechClass.INSTRUCTION)
+        startJourneyTo(next.name, next.lat, next.lng)
     }
 
     /** Acts on "the second one" against the list last read out. */
@@ -1275,21 +1308,35 @@ class NavigationForegroundService : LifecycleService() {
             nearLng = DrishyaState.currentLongitude,
             limit = SPOKEN_RESULTS
         ) { places ->
-            when {
-                places.isEmpty() -> {
-                    speakerManager.speak(
-                        "I couldn't find $query nearby. Try saying the name differently.",
-                        SpeechClass.INSTRUCTION
-                    )
-                    firebaseManager.addLog(type = "NAVIGATION", description = "Place lookup failed: $query")
-                }
-                // One clear answer: just go. Reading out a list of one wastes the user's
-                // time and makes them say something else before they can start walking.
-                places.size == 1 -> startJourneyTo(places[0].name, places[0].lat, places[0].lng)
-                // Several candidates: "hospital" near you is a dozen places, and silently
-                // picking one is how somebody walks to the wrong door. Offer the choice.
-                else -> offerPlaces(places, "for $query")
+            if (places.isEmpty()) {
+                speakerManager.speak(
+                    "I couldn't find $query nearby. Try saying the name differently.",
+                    SpeechClass.INSTRUCTION
+                )
+                firebaseManager.addLog(type = "NAVIGATION", description = "Place lookup failed: $query")
+                return@searchPlaces
             }
+
+            // ── Nearest wins, immediately ──
+            // Asked to GO somewhere, the user has already decided; reading out three
+            // candidates makes them hold a list in their head and answer a question they
+            // did not ask. Field report: it was confusing. So the nearest match is taken
+            // and the walk starts.
+            //
+            // The alternatives are kept rather than discarded, and the confirmation names
+            // the way out — so a wrong first guess costs one sentence instead of a wasted
+            // journey. That keeps the reason the list existed without the cost of it.
+            val nearest = places.first()
+            offeredPlaces = places
+            offeredAtMs = System.currentTimeMillis()
+
+            val away = nearest.distanceM?.let { ", ${it.roundToInt()} meters away" } ?: ""
+            val alternatives = if (places.size > 1) {
+                " Say, next option, for a different one."
+            } else ""
+            speakerManager.speak("Going to ${nearest.name}$away.$alternatives", SpeechClass.INSTRUCTION)
+
+            startJourneyTo(nearest.name, nearest.lat, nearest.lng)
         }
     }
 

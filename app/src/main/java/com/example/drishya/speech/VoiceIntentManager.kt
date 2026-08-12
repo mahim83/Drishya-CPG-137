@@ -466,6 +466,8 @@ class VoiceIntentManager(private val context: Context) {
             // ── Map and route questions, all answerable without looking at the screen ──
             // Checked before the generic WHERE/FRONT keywords below, which are broad enough
             // to swallow several of them.
+            // Before NEXT_TURN: "next option" is about the destination, not the route.
+            NEXT_OPTION_PATTERN.containsMatchIn(uppercaseText) -> "NEXT_OPTION"
             NEXT_TURN_PATTERN.containsMatchIn(uppercaseText) -> "NEXT_TURN"
             FACING_PATTERN.containsMatchIn(uppercaseText) -> "FACING"
             NEARBY_PATTERN.containsMatchIn(uppercaseText) -> "NEARBY"
@@ -678,6 +680,12 @@ class VoiceIntentManager(private val context: Context) {
             Regex("\\b((RE)?C[EN]NT(ER|RE) (THE )?MAP|CENTRE ON ME|CENTER ON ME|FOLLOW ME)\\b")
         private val MAP_ZOOM_IN_PATTERN = Regex("\\bZOOM IN\\b")
         private val MAP_ZOOM_OUT_PATTERN = Regex("\\bZOOM OUT\\b")
+
+        /** "next option" — the nearest match was the wrong one, try the one after it. */
+        private val NEXT_OPTION_PATTERN = Regex(
+            "\b(NEXT (OPTION|ONE|PLACE|RESULT)|ANOTHER (ONE|PLACE)" +
+                "|NOT (THAT|THIS) ONE|DIFFERENT (ONE|PLACE)|SOMEWHERE ELSE)\b"
+        )
 
         /** Words for choosing from a spoken list of search results. */
         private val ORDINALS = mapOf(
