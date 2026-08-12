@@ -121,6 +121,28 @@ class VoiceIntentManager(private val context: Context) {
     @Volatile
     var onListeningStateChanged: ((Boolean) -> Unit)? = null
 
+    // ── Partial-result fast path (see onPartialResults) ──
+    private var lastPartialText: String = ""
+    private var partialRequireWakeWord = false
+
+    /**
+     * Fires once a partial transcription has stopped changing. If it already resolves to a
+     * real command, the session is ended early and the result delivered — skipping the
+     * recogniser's own silence timeout.
+     */
+    private val partialSettleRunnable = Runnable {
+        val text = lastPartialText
+        if (text.isBlank() || activeCallback == null) return@Runnable
+        val token = resolveToken(text, partialRequireWakeWord)
+        if (token in UNRESOLVED_TOKENS || token == "WAKE_WORD_ONLY") return@Runnable
+
+        Log.d("VoiceIntentManager", "Acting on settled partial \"$text\" -> $token")
+        // Cancel rather than stop: cancelling is silent, and the result is already known.
+        speechRecognizer?.cancel()
+        isListening = false
+        deliverResult(token)
+    }
+
     // Watchdog: if the recognizer never delivers a result or error (a known Android
     // failure mode), force-recover so the app doesn't stay deaf until restart.
     private val watchdogRunnable = Runnable {
@@ -161,6 +183,7 @@ class VoiceIntentManager(private val context: Context) {
         activeCallback = null
         isListening = false
         mainHandler.removeCallbacks(watchdogRunnable)
+        mainHandler.removeCallbacks(partialSettleRunnable)
         // NOTE: deliberately NOT un-muting here — the recognizer's STOP tone plays right
         // after this, and restoring the stream first let it beep at every passive session
         // end. The service releases the mute at the real boundaries (command session,
@@ -212,6 +235,9 @@ class VoiceIntentManager(private val context: Context) {
             }
 
             activeCallback = callback
+            lastPartialText = ""
+            partialRequireWakeWord = requireWakeWord
+            mainHandler.removeCallbacks(partialSettleRunnable)
             val recognizer = speechRecognizer
             if (recognizer == null) {
                 Log.e("VoiceIntentManager", "SpeechRecognizer not initialized or unavailable")
@@ -235,6 +261,8 @@ class VoiceIntentManager(private val context: Context) {
                 // command ("start napping") while the right words sit second — matching
                 // across all of them is the cheapest accuracy win available here.
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MAX_ALTERNATIVES)
+                // Streamed transcriptions are what the fast path above acts on.
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 // Shorter end-of-speech silence so short commands ("washroom") come back
                 // quickly instead of waiting through the recognizer's default long timeout.
                 val silenceMs = if (mappingMode) MAPPING_SILENCE_MS else DEFAULT_SILENCE_MS
@@ -306,7 +334,37 @@ class VoiceIntentManager(private val context: Context) {
                     deliverResult(token)
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) {}
+                /**
+                 * ── The fast path ──
+                 *
+                 * The recogniser streams partial transcriptions while the user is still
+                 * talking, then waits out a silence timeout before declaring the utterance
+                 * finished. That timeout is dead air: for "washroom" — three quarters of a
+                 * second of speech — the app used to sit silent for another 1.2 s before
+                 * reacting, which is most of what "it feels slow" actually was.
+                 *
+                 * So a partial that already resolves to a real command is acted on without
+                 * waiting. The guard against acting too early is that the text must have
+                 * STOPPED CHANGING for [PARTIAL_SETTLE_MS]: "stop" is still changing while
+                 * someone is part-way through "stop mapping", so the prefix cannot fire the
+                 * wrong command. It is custom endpointing, roughly a second faster than the
+                 * recogniser's own.
+                 */
+                override fun onPartialResults(partialResults: Bundle?) {
+                    if (activeCallback == null) return
+                    val text = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (text.isEmpty()) return
+
+                    if (text != lastPartialText) {
+                        lastPartialText = text
+                        mainHandler.removeCallbacks(partialSettleRunnable)
+                        mainHandler.postDelayed(partialSettleRunnable, PARTIAL_SETTLE_MS)
+                    }
+                }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
 
@@ -756,7 +814,15 @@ class VoiceIntentManager(private val context: Context) {
         private val UNRESOLVED_TOKENS = setOf("UNKNOWN", "NO_WAKE_WORD", "NO_INPUT")
 
         /** How long the recognizer waits for more speech before returning a result. */
-        private const val DEFAULT_SILENCE_MS = 1200L
+        private const val DEFAULT_SILENCE_MS = 900L
+
+        /**
+         * How long a partial transcription must stay unchanged before it is acted on.
+         * Short enough to beat the recogniser's own endpointing by a clear margin, long
+         * enough that a prefix ("stop") cannot fire while a longer command ("stop mapping")
+         * is still being spoken.
+         */
+        private const val PARTIAL_SETTLE_MS = 400L
 
         /** Mapping commands are short and deliberate; the extra wait is pure latency. */
         private const val MAPPING_SILENCE_MS = 700L

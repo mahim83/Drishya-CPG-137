@@ -516,6 +516,12 @@ class NavigationForegroundService : LifecycleService() {
             speakerManager.speak("Listening again.", SpeechClass.INSTRUCTION)
         }
         commandModeRequested = true
+        // Cut the app off mid-sentence. Pressing the button means "listen to me now", and
+        // the loop refuses to open the mic while TTS is playing (or it hears its own
+        // voice) — so a press during a long announcement used to wait out the whole
+        // sentence before even beeping. Stopping the speech makes the trigger feel
+        // immediate, and the user was clearly not listening to it anyway.
+        speakerManager.stopSpeaking()
         // If a session is mid-flight, restart it now so an early/second press retries
         // immediately instead of waiting out the current one.
         voiceIntentManager.stopListening()
