@@ -15,15 +15,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBox
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ExitToApp
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -66,7 +63,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 enum class MainTab {
-    HUD, OUTDOOR, PROFILE, LOGS, SIMULATOR, MAP
+    HUD, OUTDOOR, PROFILE, SIMULATOR, MAP
 }
 
 @Composable
@@ -142,9 +139,6 @@ fun MainScreen(
     var indoorY by remember { mutableStateOf(0f) }
 
     val isCloseObstacle = latestObstacle != null && latestObstacle!!.relativeDistance <= 1.5f
-
-    // Session Logs State
-    val sessionLogs by firebaseManager.logs.collectAsState()
 
     // Pulse animation for Active Status Dot
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
@@ -256,7 +250,7 @@ fun MainScreen(
                 if (finalObs.relativeDistance <= 1.5f) {
                     firebaseManager.addLog(
                         "OBSTACLE_ALERT",
-                        "Simulator generated: ${finalObs.label} detected at ${finalObs.relativeDistance}m"
+                        "Simulator generated: ${finalObs.label} detected at %.1f m".format(finalObs.relativeDistance)
                     )
                 }
             } else {
@@ -392,7 +386,6 @@ fun MainScreen(
                                 text = when (selectedTab) {
                                     MainTab.HUD -> if (isSimulationActive) "Simulator mode" else "Vision active"
                                     MainTab.PROFILE -> "Profile & account"
-                                    MainTab.LOGS -> "Session history"
                                     MainTab.SIMULATOR -> "Developer simulator"
                                     MainTab.OUTDOOR -> "Outdoor walking"
                                     MainTab.MAP -> "AI floor-plan maps"
@@ -449,7 +442,14 @@ fun MainScreen(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = "${latestObstacle?.label?.replaceFirstChar { it.uppercase() }} ahead — ${latestObstacle?.relativeDistance} m",
+                            // Interpolating the raw Float printed the sensor's full
+                            // precision — "Person ahead — 1.0923445 m" — on the largest,
+                            // most urgent text on the screen, while the chip below it
+                            // showed the same value correctly as "1.1 m".
+                            text = "%s ahead — %.1f m".format(
+                                latestObstacle?.label?.replaceFirstChar { it.uppercase() }.orEmpty(),
+                                latestObstacle?.relativeDistance ?: 0f
+                            ),
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp
@@ -496,15 +496,6 @@ fun MainScreen(
                         textSecondary = textSecondary,
                         accentColor = accentColor,
                         accentSecondary = accentSecondary,
-                        cardBackground = cardBackground,
-                        cardBorderColor = cardBorderColor
-                    )
-                    MainTab.LOGS -> RenderLogsTab(
-                        sessionLogs = sessionLogs,
-                        isLightMode = isLightMode,
-                        textPrimary = textPrimary,
-                        textSecondary = textSecondary,
-                        accentColor = accentColor,
                         cardBackground = cardBackground,
                         cardBorderColor = cardBorderColor
                     )
@@ -619,14 +610,6 @@ fun MainScreen(
                             isLightMode = isLightMode,
                             modifier = Modifier.weight(1f),
                             onClick = { selectedTab = MainTab.OUTDOOR }
-                        )
-                        TabButton(
-                            label = "LOGS",
-                            iconSymbol = "📜",
-                            isActive = selectedTab == MainTab.LOGS,
-                            isLightMode = isLightMode,
-                            modifier = Modifier.weight(1f),
-                            onClick = { selectedTab = MainTab.LOGS }
                         )
                         TabButton(
                             label = "PROFILE",
@@ -1202,70 +1185,6 @@ fun RenderProfileTab(
     }
 }
 
-// ---------------- HISTORY LOGS TAB VIEW ----------------
-@Composable
-fun RenderLogsTab(
-    sessionLogs: List<com.example.drishya.data.firebase.SessionLog>,
-    isLightMode: Boolean,
-    textPrimary: Color,
-    textSecondary: Color,
-    accentColor: Color,
-    cardBackground: Color,
-    cardBorderColor: Color
-) {
-    GlassmorphicCard(
-        modifier = Modifier.fillMaxSize(),
-        borderColor = cardBorderColor,
-        backgroundColor = cardBackground
-    ) {
-        Text(
-            text = "📜 SESSION TELEMETRY HISTORY",
-            fontSize = 13.sp,
-            color = accentColor,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 12.dp)
-        )
-
-        if (sessionLogs.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "No Session Logs Found",
-                        color = textPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Trigger simulator hazards or navigate in HUD to collect telemetry data.",
-                        color = textSecondary,
-                        fontSize = 11.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 24.dp)
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(sessionLogs, key = { it.id }) { logItem ->
-                    LogItemRow(
-                        logItem = logItem,
-                        isLightMode = isLightMode,
-                        textPrimary = textPrimary,
-                        textSecondary = textSecondary
-                    )
-                }
-            }
-        }
-    }
-}
-
 // ---------------- SIMULATOR TAB VIEW ----------------
 @Composable
 fun RenderSimulatorTab(
@@ -1420,7 +1339,7 @@ fun RenderSimulatorTab(
                             val obsList = listOf("chair", "stairs", "door", "person", "vehicle")
                             val obs = DetectionResult(obsList.random(), 0.92f, 1.1f)
                             visionManager.setMockObstacle(obs)
-                            firebaseManager.addLog("OBSTACLE_ALERT", "Mock obstacle injected: ${obs.label} at ${obs.relativeDistance}m")
+                            firebaseManager.addLog("OBSTACLE_ALERT", "Mock obstacle injected: ${obs.label} at %.1f m".format(obs.relativeDistance))
                             Toast.makeText(context, "Injected Obstacle: ${obs.label}", Toast.LENGTH_SHORT).show()
                         },
                         colors = ButtonDefaults.buttonColors(

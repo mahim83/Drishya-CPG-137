@@ -35,6 +35,7 @@ import com.example.drishya.ui.design.HairlineDivider
 import com.example.drishya.ui.design.Panel
 import com.example.drishya.ui.design.StatusChip
 import com.example.drishya.ui.design.StatusTone
+import com.example.drishya.core.DrishyaState
 import com.example.drishya.vision.VisionManager
 
 /**
@@ -258,6 +259,17 @@ private fun EnrollPersonDialog(
                             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                             scaleType = PreviewView.ScaleType.FILL_CENTER
                         }.also { visionManager.startCamera(lifecycleOwner, it) }
+                    },
+                    onRelease = {
+                        // Binding this preview claimed the camera for the UI. Without giving
+                        // the claim back, the flag stayed set after the dialog closed with no
+                        // preview left alive, and the service's headless bind kept deferring
+                        // to a viewfinder that no longer existed — so obstacle, face and OCR
+                        // detection stayed dead for the rest of the session. The HUD's
+                        // viewfinder already does exactly this; enrollment was the one
+                        // camera owner that never let go.
+                        visionManager.releasePreviewClaim()
+                        DrishyaState.onUiCameraReleased?.invoke()
                     },
                     modifier = Modifier.fillMaxSize()
                 )

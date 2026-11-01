@@ -129,4 +129,88 @@ class JourneyCoordinatorTest {
         assertNull(journey.pendingDestination)
         assertFalse(journey.isAwaitingOutdoorHandoff)
     }
+
+    // ── The bug that silently killed every street journey ──
+
+    @Test
+    fun `an undecided environment does not block the street leg when a fix exists`() {
+        // Asked for a hostel 378 m away, the field device announced the distance, routed to
+        // the demo map's LOBBY, said "step outside and I'll start guiding you" — and then
+        // never did anything at all. The detector had not committed to OUTDOOR (GPS was
+        // reporting 20 m, inside its undecided band), and UNKNOWN was being treated as
+        // "indoors" — so the handoff waited on a transition that never arrived.
+        val action = journey.requestOutdoorDestination(
+            JourneyCoordinator.Destination("Hostel N", 30.36, 76.37),
+            Environment.UNKNOWN,
+            exitToken = "LOBBY",
+            hasUsableFix = true
+        )
+        assertTrue(
+            "not knowing where you are is not evidence of being indoors",
+            action is JourneyCoordinator.Action.StartOutdoor
+        )
+        assertEquals(JourneyCoordinator.Leg.OUTDOOR, journey.leg)
+    }
+
+    @Test
+    fun `with no fix at all the exit leg is still the honest plan`() {
+        val action = journey.requestOutdoorDestination(
+            JourneyCoordinator.Destination("Hostel N", 30.36, 76.37),
+            Environment.UNKNOWN,
+            exitToken = "LOBBY",
+            hasUsableFix = false
+        )
+        assertTrue(action is JourneyCoordinator.Action.RouteIndoor)
+    }
+
+    @Test
+    fun `being genuinely indoors still routes to the exit first`() {
+        val action = journey.requestOutdoorDestination(
+            JourneyCoordinator.Destination("Hostel N", 30.36, 76.37),
+            Environment.INDOOR,
+            exitToken = "LOBBY",
+            hasUsableFix = true
+        )
+        assertTrue(action is JourneyCoordinator.Action.RouteIndoor)
+    }
+
+    @Test
+    fun `a stalled handoff eventually starts guiding rather than staying silent`() {
+        journey.requestOutdoorDestination(
+            JourneyCoordinator.Destination("Hostel N", 30.36, 76.37),
+            Environment.INDOOR,
+            exitToken = "LOBBY",
+            hasUsableFix = true
+        )
+        assertTrue(journey.isAwaitingOutdoorHandoff)
+
+        assertTrue(
+            "not yet — the user may genuinely still be walking out",
+            journey.considerStalledHandoff(hasUsableFix = true, waitedMs = 5_000L)
+                is JourneyCoordinator.Action.None
+        )
+
+        val rescue = journey.considerStalledHandoff(
+            hasUsableFix = true,
+            waitedMs = JourneyCoordinator.STALLED_HANDOFF_MS + 1
+        )
+        assertTrue(
+            "silence is the worst answer for someone who cannot see the screen",
+            rescue is JourneyCoordinator.Action.StartOutdoor
+        )
+    }
+
+    @Test
+    fun `a stalled handoff without a fix keeps waiting rather than guessing`() {
+        journey.requestOutdoorDestination(
+            JourneyCoordinator.Destination("Hostel N", 30.36, 76.37),
+            Environment.INDOOR,
+            exitToken = "LOBBY",
+            hasUsableFix = true
+        )
+        assertTrue(
+            journey.considerStalledHandoff(hasUsableFix = false, waitedMs = 60_000L)
+                is JourneyCoordinator.Action.None
+        )
+    }
 }

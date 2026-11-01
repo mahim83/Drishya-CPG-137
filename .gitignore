@@ -13,3 +13,27 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# --- Secrets & local config (never commit) ---
+local.properties
+google-services.json
+**/google-services.json
+.env
+.env.*
+*.jks
+*.keystore
+*.pem
+serviceAccount*.json
+functions/.env*
+functions/.runtimeconfig.json
+
+# --- Build output / dependencies ---
+build/
+**/build/
+node_modules/
+**/node_modules/
+.firebase/
+*-debug.log
+
+# --- Source backup archives ---
+*.zip

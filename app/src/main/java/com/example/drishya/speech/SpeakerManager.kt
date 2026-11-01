@@ -9,39 +9,56 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.drishya.core.DrishyaState
+import com.example.drishya.voice.SpeechPriority
+import com.example.drishya.voice.SpeechQueue
+import com.example.drishya.voice.Utterance
+import com.example.drishya.voice.VoiceLog
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Priority class of a speech request. While an utterance is playing, a request of a
- * LOWER class is dropped outright (not queued) — a routine progress report must never
- * cut off, or queue behind, a turn instruction or an obstacle alert. A request of an
- * equal or higher class preempts (flushes) the current utterance.
+ * Legacy priority classes, kept so existing call sites compile unchanged. New code should
+ * use [SpeechPriority] directly, which distinguishes the lanes this app actually has.
  */
 enum class SpeechClass(val priority: Int) {
-    /** Imminent danger: obstacle alerts. Preempts everything, is never dropped. */
     EMERGENCY(3),
-
-    /** Discrete navigation instructions ("Turn left...") and direct answers to the user. */
     INSTRUCTION(2),
-
-    /** Periodic progress reports, recalibration notices. Dropped if anything is speaking. */
     PROGRESS(1),
+    CHATTER(0);
 
-    /** Nice-to-have commentary. Always droppable. */
-    CHATTER(0)
+    fun toPriority(): SpeechPriority = when (this) {
+        EMERGENCY -> SpeechPriority.SAFETY
+        INSTRUCTION -> SpeechPriority.DIRECT_ANSWER
+        PROGRESS -> SpeechPriority.NAVIGATION
+        CHATTER -> SpeechPriority.AMBIENT
+    }
 }
 
 /**
- * Manages the Text-To-Speech (TTS) engine for outputting assistive voice guidance instructions.
+ * The one and only way this app makes speech.
  *
- * Speech requested before the engine finishes initializing is queued and replayed once ready
- * (previously it was silently dropped, which made the app appear unresponsive right after
- * launch). Callers may pass an onDone callback to sequence actions after speech completes —
- * e.g. opening the microphone only after the "Listening" prompt has finished playing.
+ * ── What was wrong ──
  *
- * Utterances carry a [SpeechClass]; see its docs for the preempt/drop policy. The legacy
- * speak(text, flush, onDone) signature maps to INSTRUCTION and is kept for UI callers.
+ * There was no queue. Every request ended in `engine.speak(text, QUEUE_FLUSH, ...)`, so an
+ * equal-or-higher priority message TRUNCATED whatever was playing, and a lower one was
+ * discarded unheard. Since nearly every message used the same class, two in a row meant the
+ * first was cut off mid-word. Whether a user heard a complete sentence depended on network
+ * timing: "Looking for Apollo Pharmacy" was guillotined by "Going to Apollo Pharmacy, 450
+ * metres away" the moment the Places call returned. That is the whole of "it speaks
+ * responses in the wrong order", "it starts one response then switches", and "it announces
+ * only part of a location".
+ *
+ * Worse, speech requested while the microphone was open was DROPPED — so the answer to a
+ * command could be destroyed by the very act of listening for the command.
+ *
+ * ── What happens now ──
+ *
+ * Requests go into a [SpeechQueue] ordered by priority then arrival. Exactly one utterance
+ * is ever handed to the engine; the next starts when that one genuinely finishes. Nothing is
+ * truncated unless a caller explicitly interrupts, and nothing is lost except by the expiry
+ * each message declares for itself — a stale obstacle warning drops silently, a direct
+ * answer waits.
  */
 class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
 
@@ -50,51 +67,73 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
     @Volatile
     private var isInitialized = false
 
-    // Audio focus: announcements duck (not silence) other audio — music, and critically
-    // TalkBack — instead of shouting over it, and release the focus when done speaking.
     private val audioManager =
         context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val speechAudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
-    private val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-        .setAudioAttributes(speechAudioAttributes)
-        .build()
+    private val focusRequest =
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(speechAudioAttributes)
+            .build()
 
-    /** The voice currently loaded, so it is only switched when the script changes. */
+    @Volatile
+    private var holdsAudioFocus = false
+
     @Volatile
     private var activeLocale: Locale = ENGLISH_LOCALE
-
     private var warnedMissingHindi = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val utteranceCounter = AtomicInteger(0)
-    private val doneCallbacks = HashMap<String, () -> Unit>()
+    private val utteranceCounter = AtomicLong(0)
 
-    // The utterance currently owning the engine (QUEUE_FLUSH ⇒ at most one) and its class.
-    // Cleared when that exact utterance finishes; a stale onDone from a flushed utterance
-    // must not clear the class of the one that replaced it.
+    private val queue = SpeechQueue()
+
+    /** The utterance currently in the engine, if any. */
     @Volatile
-    private var activeUtteranceId: String? = null
-
-    @Volatile
-    private var activeClass: SpeechClass? = null
-
-    private data class PendingSpeech(val text: String, val klass: SpeechClass, val onDone: (() -> Unit)?)
-    private val pendingSpeech = mutableListOf<PendingSpeech>()
+    private var active: Utterance? = null
 
     /**
-     * The wait-for-quiet slot (see [speakWhenQuiet]). A single slot, newest wins:
-     * two deferred remarks queued up would defeat the whole point of deferring.
+     * Priority of whatever is being spoken right now, or null if silent.
+     *
+     * Exposed so the listening loop can decide whether a sentence is worth staying deaf
+     * for. The mic cannot open while the app talks (the passive session mutes the very
+     * stream speech plays on), so every spoken word is a window in which the wake word
+     * goes unheard — and object commentary is not worth that window.
      */
-    private data class QuietSpeech(val text: String, val klass: SpeechClass, val expiresAtMs: Long)
+    val speakingPriority: SpeechPriority?
+        get() = active?.priority
 
     @Volatile
-    private var pendingQuiet: QuietSpeech? = null
+    private var activeId: String? = null
+
+    /**
+     * The utterance already retried once, so a broken message can't loop forever.
+     *
+     * Tracked by IDENTITY, not by utterance id: a retry goes back through [speakNow], which
+     * mints a FRESH id. Keying the guard on the id meant it never matched on the second
+     * failure — every retry looked like a first attempt, so a message the engine refuses to
+     * speak was re-submitted forever, and because a synchronous `engine.speak` failure
+     * completes inline that recursion could also overflow the stack. The utterance object is
+     * the thing being retried, so it is what the guard has to remember.
+     */
+    @Volatile
+    private var retriedUtterance: Utterance? = null
+
+    /**
+     * The last message that carried information, kept verbatim for "repeat".
+     *
+     * "Repeat" used to re-read the current navigation instruction, which is a different
+     * sentence from whatever was last said — ask "how far?", then "repeat", and you got a
+     * different answer. Someone asking for a repeat is telling you they missed it; replying
+     * with something else is the one answer guaranteed to be wrong.
+     */
+    @Volatile
+    var lastSpoken: String? = null
+        private set
 
     init {
-        // Initialize the TextToSpeech engine with application context to prevent context leaks
         tts = TextToSpeech(context.applicationContext, this)
     }
 
@@ -102,158 +141,366 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             val result = setEngineLanguage(ENGLISH_LOCALE)
             if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                Log.e("SpeakerManager", "US English Language is not supported or missing data on this device")
+                Log.e(TAG, "US English is not supported or missing data on this device")
             } else {
+                // Every callback hops to the main thread: the queue, the active utterance
+                // and the handler callbacks are all main-thread state, and TTS engines
+                // deliver these from their own threads.
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
 
-                    override fun onDone(utteranceId: String?) = finishUtterance(utteranceId)
+                    override fun onDone(utteranceId: String?) {
+                        mainHandler.post { completeUtterance(utteranceId, failed = false) }
+                    }
 
-                    override fun onStop(utteranceId: String?, interrupted: Boolean) =
-                        finishUtterance(utteranceId)
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        mainHandler.post { completeUtterance(utteranceId, failed = false) }
+                    }
 
                     @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) = finishUtterance(utteranceId)
+                    override fun onError(utteranceId: String?) {
+                        mainHandler.post { completeUtterance(utteranceId, failed = true) }
+                    }
 
-                    override fun onError(utteranceId: String?, errorCode: Int) =
-                        finishUtterance(utteranceId)
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        mainHandler.post { completeUtterance(utteranceId, failed = true) }
+                    }
                 })
                 isInitialized = true
-                Log.d("SpeakerManager", "TTS engine successfully initialized in US English")
+                Log.d(TAG, "TTS engine initialized")
             }
         } else {
-            Log.e("SpeakerManager", "Text-To-Speech initialization failed with status: $status")
+            Log.e(TAG, "TTS initialization failed with status: $status")
         }
-        drainPending()
+        // Anything requested before the engine was ready is already sitting in the queue.
+        mainHandler.post { pump() }
     }
 
-    private fun finishUtterance(utteranceId: String?) {
-        if (utteranceId != null && utteranceId == activeUtteranceId) {
-            activeUtteranceId = null
-            activeClass = null
-            com.example.drishya.core.DrishyaState.setTtsSpeaking(false)
-            audioManager.abandonAudioFocusRequest(focusRequest)
-            // The channel just went quiet — a deferred remark may now take its turn.
-            mainHandler.post { drainQuietSlot() }
-        }
-        val callback = synchronized(doneCallbacks) { doneCallbacks.remove(utteranceId) } ?: return
-        mainHandler.post(callback)
-    }
+    // ── Public API ──────────────────────────────────────────────────────────────────
 
-    /** Speaks the deferred remark if it is still fresh; expired ones vanish silently. */
-    private fun drainQuietSlot() {
-        val pending = pendingQuiet ?: return
-        if (activeClass != null) return // something else claimed the channel first
-        pendingQuiet = null
-        if (System.currentTimeMillis() > pending.expiresAtMs) {
-            Log.d("SpeakerManager", "Deferred speech expired unspoken: ${pending.text}")
-            return
-        }
-        if (com.example.drishya.core.DrishyaState.isVoiceCaptureActive) return
-        speak(pending.text, pending.klass)
-    }
-
-    /**
-     * The polite lane: speaks [text] immediately if nothing is playing, otherwise waits
-     * for the current utterance to finish and speaks then — unless [ttlMs] has passed,
-     * in which case it is dropped silently (stale news is worse than no news).
-     *
-     * This is the missing middle between SpeakerManager's two existing behaviors (drop
-     * outright / interrupt): ambient remarks like "Rahul is nearby" are worth saying,
-     * but never worth cutting off a turn instruction for.
-     */
-    fun speakWhenQuiet(text: String, klass: SpeechClass = SpeechClass.CHATTER, ttlMs: Long = 4000L) {
-        mainHandler.post {
-            pendingQuiet = QuietSpeech(text, klass, System.currentTimeMillis() + ttlMs)
-            if (activeClass == null) drainQuietSlot()
-        }
-    }
-
-    private fun drainPending() {
-        val queued = synchronized(pendingSpeech) {
-            val copy = pendingSpeech.toList()
-            pendingSpeech.clear()
-            copy
-        }
-        for (item in queued) {
-            if (isInitialized) {
-                speak(item.text, item.klass, item.onDone)
-            } else {
-                // Engine failed to initialize — speech is impossible, but any chained
-                // action (like starting voice recognition) must still run.
-                item.onDone?.let { mainHandler.post(it) }
-            }
-        }
-    }
-
-    /**
-     * Legacy entry point kept for existing callers. [flush] = true maps to INSTRUCTION
-     * (preempts current speech), false to PROGRESS (droppable, never interrupts).
-     */
+    /** Legacy entry point. [flush] = true maps to a direct answer, false to route guidance. */
     @JvmOverloads
     fun speak(text: String, flush: Boolean = true, onDone: (() -> Unit)? = null) {
         speak(text, if (flush) SpeechClass.INSTRUCTION else SpeechClass.PROGRESS, onDone)
     }
 
-    /**
-     * Speaks [text] under the priority rules of [klass] (see [SpeechClass]). [onDone] fires
-     * on the main thread once this utterance finishes playing — or immediately if the
-     * request is dropped or speech is impossible — so chained actions always run.
-     */
     fun speak(text: String, klass: SpeechClass, onDone: (() -> Unit)? = null) {
-        val engine = tts
-        if (engine == null) {
-            Log.w("SpeakerManager", "TTS has been destroyed. Speech aborted for: $text")
-            onDone?.let { mainHandler.post(it) }
-            return
-        }
-        if (!isInitialized) {
-            Log.d("SpeakerManager", "TTS not ready yet, queueing speech: $text")
-            synchronized(pendingSpeech) { pendingSpeech.add(PendingSpeech(text, klass, onDone)) }
-            return
-        }
+        enqueue(Utterance(text = text, priority = klass.toPriority(), onDone = onDone))
+    }
 
-        // Mic gate: while the speech recognizer is capturing the user's voice, the app
-        // must not talk over it — its own TTS was drowning out spoken commands. Only
-        // emergencies (obstacle alerts) may break through.
-        if (com.example.drishya.core.DrishyaState.isVoiceCaptureActive && klass != SpeechClass.EMERGENCY) {
-            Log.d("SpeakerManager", "Dropped ${klass.name} speech (mic is open): $text")
-            onDone?.let { mainHandler.post(it) }
-            return
-        }
+    /** The ordinary lane: queued in priority order, spoken when its turn comes. */
+    fun speak(
+        text: String,
+        priority: SpeechPriority,
+        dedupeKey: String? = null,
+        onDone: (() -> Unit)? = null
+    ) {
+        enqueue(Utterance(text = text, priority = priority, dedupeKey = dedupeKey, onDone = onDone))
+    }
 
-        // Priority gate: never let a lower class interrupt (or queue behind) a higher one.
-        val current = activeClass
-        if (current != null && klass.priority < current.priority) {
-            Log.d("SpeakerManager", "Dropped ${klass.name} speech (busy with ${current.name}): $text")
-            onDone?.let { mainHandler.post(it) }
-            return
-        }
+    /** Safety lane: jumps the queue, interrupts, and expires quickly if it can't be said now. */
+    fun speakHighPriority(text: String, onDone: (() -> Unit)? = null) {
+        enqueue(
+            Utterance(
+                text = text,
+                priority = SpeechPriority.SAFETY,
+                interrupts = true,
+                onDone = onDone
+            )
+        )
+    }
 
-        val utteranceId = "drishya_tts_${utteranceCounter.incrementAndGet()}"
-        if (onDone != null) {
-            synchronized(doneCallbacks) { doneCallbacks[utteranceId] = onDone }
-        }
-        activeUtteranceId = utteranceId
-        activeClass = klass
-        com.example.drishya.core.DrishyaState.setTtsSpeaking(true)
-        // Hand the audio path back from passive listening BEFORE any sound starts:
-        // guidance plays on the same stream the passive loop mutes to kill recognizer
-        // beeps, so without this the user sees instructions on screen but hears nothing.
-        com.example.drishya.core.DrishyaState.onAppAudioStarting?.invoke()
-        audioManager.requestAudioFocus(focusRequest)
-        // Read text can now come back in Hindi (Cloud Vision is given a Devanagari hint),
-        // and an English voice handed Devanagari either spells it out or says nothing at
-        // all. Pick the voice from the SCRIPT rather than assuming the app's own language.
-        selectVoiceFor(text)
-        Log.d("SpeakerManager", "Speaking [${klass.name}]: $text")
-        val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-        if (result != TextToSpeech.SUCCESS) {
-            finishUtterance(utteranceId)
+    /**
+     * Cuts off whatever is playing and says [text] instead. For the user's own commands:
+     * they have stopped listening to the old sentence the moment they started speaking, so
+     * finishing it is both pointless and in the way.
+     */
+    fun interruptAndSpeak(
+        text: String,
+        priority: SpeechPriority = SpeechPriority.DIRECT_ANSWER,
+        onDone: (() -> Unit)? = null
+    ) {
+        enqueue(Utterance(text = text, priority = priority, interrupts = true, onDone = onDone))
+    }
+
+    /** Explicitly the polite lane: never interrupts, drops itself if it goes stale. */
+    fun queueSpeech(
+        text: String,
+        priority: SpeechPriority = SpeechPriority.AMBIENT,
+        ttlMs: Long = priority.defaultTtlMs,
+        dedupeKey: String? = null
+    ) {
+        enqueue(
+            Utterance(text = text, priority = priority, ttlMs = ttlMs, dedupeKey = dedupeKey)
+        )
+    }
+
+    /** Kept for existing callers; the queue now provides this behaviour natively. */
+    fun speakWhenQuiet(
+        text: String,
+        klass: SpeechClass = SpeechClass.CHATTER,
+        ttlMs: Long = 4000L
+    ) {
+        queueSpeech(text, klass.toPriority(), ttlMs, dedupeKey = text)
+    }
+
+    /**
+     * Says the last informative message again, verbatim. Returns false when there is
+     * nothing to repeat, so the caller can say so rather than falling silent.
+     */
+    fun repeatLastSpeech(): Boolean {
+        val text = lastSpoken ?: return false
+        interruptAndSpeak(text, SpeechPriority.DIRECT_ANSWER)
+        return true
+    }
+
+    /**
+     * Silences everything, immediately. Used by "stop" and by cancellation: requirement is
+     * that nothing keeps talking after the user has cancelled, which means the backlog goes
+     * too — not just the sentence in flight.
+     */
+    fun cancelSpeech() {
+        mainHandler.post {
+            val dropped = queue.clear()
+            VoiceLog.record(VoiceLog.Stage.INTERRUPT, "cancelSpeech dropped $dropped queued")
+            stopEngineAndClearActive()
+            releaseFocusIfIdle()
         }
     }
 
-    /** Switches the engine's voice only when the script actually changed. */
+    /**
+     * Drops anything still QUEUED under [key], leaving the current utterance alone. For
+     * messages overtaken by events — a "still working on it" that must not be delivered
+     * after the result it was apologising for.
+     */
+    fun cancelQueuedByKey(key: String) {
+        mainHandler.post { queue.removeByKey(key) }
+    }
+
+    /**
+     * Barge-in used right before the microphone opens: stops the sentence in flight and
+     * discards the commentary behind it, but leaves safety messages queued.
+     */
+    fun stopSpeaking() {
+        mainHandler.post {
+            val dropped = queue.dropBelow(SpeechPriority.SAFETY)
+            VoiceLog.record(VoiceLog.Stage.INTERRUPT, "barge-in dropped $dropped queued")
+            stopEngineAndClearActive()
+            releaseFocusIfIdle()
+        }
+    }
+
+    fun destroy() {
+        Log.d(TAG, "Releasing SpeakerManager resources")
+        mainHandler.removeCallbacks(watchdog)
+        mainHandler.removeCallbacks(pumpRetry)
+        queue.clear()
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        isInitialized = false
+        active = null
+        activeId = null
+        DrishyaState.setTtsSpeaking(false)
+        releaseFocus()
+    }
+
+    // ── Internals ───────────────────────────────────────────────────────────────────
+
+    private fun enqueue(utterance: Utterance) {
+        mainHandler.post {
+            if (utterance.interrupts) {
+                // Interrupting requests are the user's, or a hazard's. Stop the current
+                // sentence first so the new one is not queued behind the thing it exists to
+                // replace.
+                stopEngineAndClearActive()
+            }
+            val admission = queue.offer(utterance, System.currentTimeMillis())
+            VoiceLog.record(
+                VoiceLog.Stage.SPEAK,
+                "${utterance.priority.name} $admission: ${utterance.text.take(60)}"
+            )
+            if (admission == com.example.drishya.voice.Admission.DROPPED_IDENTICAL ||
+                admission == com.example.drishya.voice.Admission.DROPPED_OVERFLOW
+            ) {
+                // Never leave a chained action stranded because its speech was deduped.
+                utterance.onDone?.let { mainHandler.post(it) }
+                return@post
+            }
+            pump()
+        }
+    }
+
+    /** Starts the next utterance if the channel is free and allowed to be used. */
+    private fun pump() {
+        if (active != null) return
+
+        val engine = tts
+        if (engine == null || !isInitialized) {
+            // Engine not ready (or gone). Leave everything queued and try again shortly;
+            // TTL still applies, so nothing waits forever.
+            if (!queue.isEmpty()) schedulePumpRetry()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val head = queue.peek(now) ?: run {
+            releaseFocusIfIdle()
+            return
+        }
+
+        // Mic gate. While the recogniser is capturing a command, the app must not talk over
+        // the user — but the message is HELD, not destroyed. Dropping it here was why an
+        // answer could vanish entirely. Safety is the one thing that still breaks through.
+        if (DrishyaState.isVoiceCaptureActive && head.priority != SpeechPriority.SAFETY) {
+            schedulePumpRetry()
+            return
+        }
+
+        val utterance = queue.poll(now) ?: return
+        speakNow(utterance)
+    }
+
+    private fun speakNow(utterance: Utterance) {
+        val engine = tts ?: return
+        val id = "drishya_tts_${utteranceCounter.incrementAndGet()}"
+        active = utterance
+        activeId = id
+
+        DrishyaState.setTtsSpeaking(true)
+        // Hand the audio path back from passive listening BEFORE any sound starts: guidance
+        // plays on the same stream the passive loop mutes to kill recogniser beeps, so
+        // without this the user sees instructions on screen and hears nothing.
+        DrishyaState.onAppAudioStarting?.invoke()
+        acquireFocus()
+        // Read text can come back in Hindi (Cloud Vision is given a Devanagari hint), and an
+        // English voice handed Devanagari either spells it out or says nothing at all. Pick
+        // the voice from the SCRIPT rather than assuming the app's language.
+        selectVoiceFor(utterance.text)
+
+        VoiceLog.record(
+            VoiceLog.Stage.SPOKEN,
+            "start ${utterance.priority.name}: ${utterance.text.take(80)}"
+        )
+
+        // QUEUE_FLUSH is safe here precisely because this class hands the engine one
+        // utterance at a time — there is never anything of ours in the engine to flush.
+        val result = engine.speak(utterance.text, TextToSpeech.QUEUE_FLUSH, null, id)
+        if (result != TextToSpeech.SUCCESS) {
+            VoiceLog.record(VoiceLog.Stage.FAILURE, "engine.speak returned $result")
+            completeUtterance(id, failed = true)
+            return
+        }
+        armWatchdog(utterance.text)
+    }
+
+    /**
+     * Ends the active utterance and moves on.
+     *
+     * A failed utterance is retried ONCE, from the beginning. Resuming a half-spoken sentence
+     * is not an option worth having: the user would hear a fragment starting mid-word with no
+     * way to tell it apart from a complete message.
+     */
+    private fun completeUtterance(utteranceId: String?, failed: Boolean) {
+        if (utteranceId == null || utteranceId != activeId) return // stale callback
+        mainHandler.removeCallbacks(watchdog)
+
+        val finished = active
+        active = null
+        activeId = null
+
+        if (failed && finished != null && retriedUtterance !== finished) {
+            retriedUtterance = finished
+            VoiceLog.record(VoiceLog.Stage.FAILURE, "retrying whole utterance: ${finished.text.take(60)}")
+            speakNow(finished)
+            return
+        }
+        if (failed && finished != null) {
+            VoiceLog.record(
+                VoiceLog.Stage.FAILURE,
+                "dropping utterance after a failed retry: ${finished.text.take(60)}"
+            )
+        }
+        retriedUtterance = null
+
+        // Only remember messages worth repeating. "Repeat" should give back the turn
+        // instruction or the answer, never the last stray bit of commentary.
+        if (finished != null && !failed && finished.priority.rank >= SpeechPriority.OBJECT.rank) {
+            lastSpoken = finished.text
+        }
+        // The continuation runs whether the utterance succeeded or not — a chained action
+        // (opening the mic, restarting the service) must not hinge on the engine behaving.
+        finished?.onDone?.let { mainHandler.post(it) }
+
+        if (queue.isEmpty()) {
+            DrishyaState.setTtsSpeaking(false)
+            releaseFocus()
+        }
+        pump()
+    }
+
+    private fun stopEngineAndClearActive() {
+        mainHandler.removeCallbacks(watchdog)
+        val stranded = active
+        active = null
+        activeId = null
+        retriedUtterance = null
+        tts?.stop()
+        DrishyaState.setTtsSpeaking(false)
+        // A caller waiting on this utterance still needs its continuation to run, or a
+        // chained action (opening the mic, restarting the service) never happens.
+        stranded?.onDone?.let { mainHandler.post(it) }
+    }
+
+    // ── Watchdog ────────────────────────────────────────────────────────────────────
+    //
+    // Some engines never deliver onDone. Without a backstop that wedges the queue and the
+    // app goes permanently silent — the single worst failure mode for a user who has no
+    // screen to fall back on.
+
+    private val watchdog = Runnable {
+        val id = activeId ?: return@Runnable
+        VoiceLog.record(VoiceLog.Stage.FAILURE, "TTS watchdog fired; advancing queue")
+        completeUtterance(id, failed = false)
+    }
+
+    private fun armWatchdog(text: String) {
+        val estimate = (WATCHDOG_BASE_MS + text.length * WATCHDOG_PER_CHAR_MS)
+            .coerceAtMost(WATCHDOG_MAX_MS)
+        mainHandler.postDelayed(watchdog, estimate)
+    }
+
+    private val pumpRetry = Runnable { pump() }
+
+    private fun schedulePumpRetry() {
+        mainHandler.removeCallbacks(pumpRetry)
+        mainHandler.postDelayed(pumpRetry, PUMP_RETRY_MS)
+    }
+
+    // ── Audio focus ─────────────────────────────────────────────────────────────────
+    //
+    // Held across the whole queue rather than per utterance: requesting and abandoning
+    // between consecutive messages made other audio (and TalkBack) duck in and out
+    // repeatedly through what the user experiences as one announcement.
+
+    private fun acquireFocus() {
+        if (holdsAudioFocus) return
+        audioManager.requestAudioFocus(focusRequest)
+        holdsAudioFocus = true
+    }
+
+    private fun releaseFocusIfIdle() {
+        if (active == null && queue.isEmpty()) releaseFocus()
+    }
+
+    private fun releaseFocus() {
+        if (!holdsAudioFocus) return
+        audioManager.abandonAudioFocusRequest(focusRequest)
+        holdsAudioFocus = false
+    }
+
+    // ── Voice selection ─────────────────────────────────────────────────────────────
+
     private fun selectVoiceFor(text: String) {
         val wanted = if (com.example.drishya.vision.SpokenText.containsDevanagari(text)) {
             HINDI_LOCALE
@@ -263,53 +510,27 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
         if (wanted == activeLocale) return
         if (setEngineLanguage(wanted) >= 0) {
             activeLocale = wanted
-        } else if (wanted == HINDI_LOCALE) {
-            // No Hindi voice installed. Say so once rather than emitting silence the user
-            // cannot distinguish from the app being broken.
-            if (!warnedMissingHindi) {
-                warnedMissingHindi = true
-                Log.w("SpeakerManager", "No Hindi voice installed — Devanagari text can't be read aloud")
-            }
+        } else if (wanted == HINDI_LOCALE && !warnedMissingHindi) {
+            warnedMissingHindi = true
+            Log.w(TAG, "No Hindi voice installed — Devanagari text can't be read aloud")
         }
     }
 
-    private fun setEngineLanguage(locale: Locale): Int {
-        val result = tts?.setLanguage(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
-        return result
-    }
-
-    /**
-     * Immediately silences any current utterance (used right before opening the
-     * microphone, so the recognizer never hears the app's own voice).
-     */
-    fun stopSpeaking() {
-        tts?.stop()
-        val staleId = activeUtteranceId
-        if (staleId != null) finishUtterance(staleId)
-    }
-
-    /**
-     * Stops the engine and releases resources. Must be called in Activity's onDestroy.
-     */
-    fun destroy() {
-        Log.d("SpeakerManager", "Releasing SpeakerManager resources")
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
-        isInitialized = false
-        activeUtteranceId = null
-        activeClass = null
-        pendingQuiet = null
-        com.example.drishya.core.DrishyaState.setTtsSpeaking(false)
-        audioManager.abandonAudioFocusRequest(focusRequest)
-        synchronized(doneCallbacks) { doneCallbacks.clear() }
-        synchronized(pendingSpeech) { pendingSpeech.clear() }
-    }
+    private fun setEngineLanguage(locale: Locale): Int =
+        tts?.setLanguage(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
 
     private companion object {
-        /** The app's original voice. Changing it changed how every announcement sounds,
-         * which is not something to alter as a side effect of an OCR fix. */
+        const val TAG = "SpeakerManager"
+
+        /** The app's original voice. */
         val ENGLISH_LOCALE: Locale = Locale.US
         val HINDI_LOCALE: Locale = Locale("hi", "IN")
+
+        const val WATCHDOG_BASE_MS = 1_500L
+        const val WATCHDOG_PER_CHAR_MS = 90L
+        const val WATCHDOG_MAX_MS = 30_000L
+
+        /** How often the pump re-checks while blocked by the mic or an unready engine. */
+        const val PUMP_RETRY_MS = 120L
     }
 }

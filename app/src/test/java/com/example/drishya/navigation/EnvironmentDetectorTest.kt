@@ -23,9 +23,13 @@ class EnvironmentDetectorTest {
     private val doorway =
         (EnvironmentDetector.OUTDOOR_ACCURACY_M + EnvironmentDetector.INDOOR_ACCURACY_M) / 2f
 
-    private fun feed(times: Int, accuracyM: Float): Environment? {
+    private fun feed(
+        times: Int,
+        accuracyM: Float,
+        satellites: Int = EnvironmentDetector.UNKNOWN_SATELLITES
+    ): Environment? {
         var last: Environment? = null
-        repeat(times) { detector.noteFix(accuracyM)?.let { last = it } }
+        repeat(times) { detector.noteFix(accuracyM, satellites)?.let { last = it } }
         return last
     }
 
@@ -112,5 +116,48 @@ class EnvironmentDetectorTest {
         detector.reset()
         assertEquals(Environment.UNKNOWN, detector.environment)
         assertFalse(detector.isManuallyOverridden)
+    }
+
+    // ── Satellites, which are the honest signal ──
+
+    @Test
+    fun `seeing satellites means outdoors whatever the accuracy says`() {
+        // The field device reported a 20 m fix with ZERO satellites: that position came
+        // from WiFi triangulation and could sit a street away. Accuracy alone cannot tell
+        // a real fix from a lookup; the constellation can.
+        repeat(votes - 1) {
+            assertNull(detector.noteFix(deepIndoors, EnvironmentDetector.SATELLITES_MEAN_OUTDOORS))
+        }
+        assertEquals(
+            Environment.OUTDOOR,
+            detector.noteFix(deepIndoors, EnvironmentDetector.SATELLITES_MEAN_OUTDOORS)
+        )
+    }
+
+    @Test
+    fun `a confident accuracy figure with no satellites is treated as indoors`() {
+        repeat(votes - 1) { assertNull(detector.noteFix(clearSky, 0)) }
+        assertEquals(
+            "a WiFi fix labelled 20 m is still a WiFi fix",
+            Environment.INDOOR,
+            detector.noteFix(clearSky, 0)
+        )
+    }
+
+    @Test
+    fun `a partial constellation decides nothing rather than guessing`() {
+        feed(votes, clearSky, EnvironmentDetector.SATELLITES_MEAN_OUTDOORS)
+        repeat(10) {
+            assertNull(detector.noteFix(clearSky, EnvironmentDetector.SATELLITES_MEAN_INDOORS))
+        }
+        assertEquals(Environment.OUTDOOR, detector.environment)
+    }
+
+    @Test
+    fun `callers with no GNSS status still fall back to accuracy`() {
+        assertEquals(
+            Environment.OUTDOOR,
+            feed(votes, clearSky, EnvironmentDetector.UNKNOWN_SATELLITES)
+        )
     }
 }

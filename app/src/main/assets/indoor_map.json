@@ -8,7 +8,7 @@
     { "id": "JUNCTION_Y5", "displayName": "Hallway Junction", "x": 0.0, "y": 5.0, "hidden": true },
     { "id": "WASHROOM", "displayName": "Washroom", "x": -3.0, "y": 5.0, "aliases": ["TOILET", "BATHROOM", "RESTROOM"] },
     { "id": "JUNCTION_Y8", "displayName": "Hallway Junction", "x": 0.0, "y": 8.0, "hidden": true },
-    { "id": "SLEEPING_ROOM", "displayName": "Sleeping Room", "x": 4.0, "y": 8.0, "aliases": ["BEDROOM"] },
+    { "id": "SLEEPING_ROOM", "displayName": "Bedroom", "x": 4.0, "y": 8.0, "aliases": ["BEDROOM", "SLEEPING ROOM", "SLEEPING"] },
     { "id": "JUNCTION_Y10", "displayName": "Hallway Junction", "x": 0.0, "y": 10.0, "hidden": true },
     { "id": "STAIRS", "displayName": "Stairs", "x": -4.0, "y": 10.0 }
   ],

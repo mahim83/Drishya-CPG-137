@@ -153,12 +153,10 @@ class MapSchemaTranslatorTest {
     }
 
     @Test
-    fun `extracts model text from the gemini response envelope`() {
+    fun `extracts model text from the groq chat-completions envelope`() {
         val envelope = JSONObject()
-            .put("candidates", org.json.JSONArray().put(
-                JSONObject().put("content", JSONObject().put("parts", org.json.JSONArray().put(
-                    JSONObject().put("text", "{\"nodes\":[]}")
-                )))
+            .put("choices", org.json.JSONArray().put(
+                JSONObject().put("message", JSONObject().put("content", "{\"nodes\":[]}"))
             )).toString()
         assertEquals("{\"nodes\":[]}", MapIngestionClient.extractModelText(envelope))
         assertNull(MapIngestionClient.extractModelText("{\"error\":{}}"))

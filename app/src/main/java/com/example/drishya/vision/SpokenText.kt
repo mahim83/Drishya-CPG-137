@@ -31,6 +31,10 @@ object SpokenText {
         val lines = raw
             .replace(' ', ' ')
             .split('\n')
+            // Arrows first: they are meaning, not decoration, and stripDecoration would
+            // otherwise be entitled to treat them as noise.
+            .map { expandArrows(it) }
+            .map { expandNumberRanges(it) }
             .map { stripDecoration(it) }
             .filter { it.isNotBlank() }
 
@@ -43,7 +47,63 @@ object SpokenText {
             .let { dropConsecutiveDuplicates(it) }
 
         val joined = joinIntoSentences(merged)
-        return truncateAtSentence(tidy(joined), maxChars)
+        return prependWarning(truncateAtSentence(tidy(joined), maxChars))
+    }
+
+    /**
+     * Turns arrow glyphs into the direction they mean.
+     *
+     * An arrow is the most useful thing on a wayfinding sign and the least useful thing to a
+     * speech engine, which either skips it silently or names the character. The phrase is
+     * appended rather than substituted in place so it reads naturally whichever side of the
+     * text the arrow sits on: both "EXIT →" and "→ EXIT" become "EXIT, to your right".
+     */
+    private fun expandArrows(line: String): String {
+        var stripped = line
+        val directions = LinkedHashSet<String>()
+
+        // Multi-character forms first, or the '-' and '<' of "<-" survive as debris.
+        for ((pattern, phrase) in ASCII_ARROWS) {
+            if (stripped.contains(pattern)) {
+                directions.add(phrase)
+                stripped = stripped.replace(pattern, " ")
+            }
+        }
+        val remaining = StringBuilder()
+        for (ch in stripped) {
+            val phrase = ARROW_GLYPHS[ch]
+            if (phrase != null) directions.add(phrase) else remaining.append(ch)
+        }
+
+        // No arrow: hand the line back UNTOUCHED. Collapsing whitespace here would destroy
+        // the wide gaps that separate words on a spaced-out sign, and "E X I T  N O W"
+        // would come out as "EXITNOW".
+        if (directions.isEmpty()) return line
+
+        val body = remaining.toString().trim()
+        if (body.isEmpty()) {
+            return directions.joinToString(" and ").replaceFirstChar { it.uppercase() }
+        }
+        return "$body, ${directions.joinToString(" and ")}"
+    }
+
+    /** "201-210" → "201 to 210". A dash between numbers is a range, and reads as one. */
+    private fun expandNumberRanges(line: String): String =
+        line.replace(Regex("(\\d)\\s*[-–—]\\s*(\\d)"), "$1 to $2")
+
+    /**
+     * Leads with the hazard when the text contains one.
+     *
+     * Someone pointing a camera at a sign has no way to know it is a warning until the words
+     * arrive, and the hazard word can sit anywhere in the text — including after a line of
+     * boilerplate. Leading with "Warning" costs one word and moves the part that matters to
+     * where it cannot be missed.
+     */
+    private fun prependWarning(text: String): String {
+        if (text.isBlank()) return text
+        val upper = text.uppercase()
+        if (upper.startsWith("WARNING")) return text
+        return if (HAZARD_WORDS.any { upper.contains(it) }) "Warning. $text" else text
     }
 
     /** True when the text contains Devanagari, so the caller can pick a Hindi voice. */
@@ -177,6 +237,43 @@ object SpokenText {
 
     /** Consecutive lone characters needed before they're treated as one word. */
     private const val MIN_RUN = 3
+
+    /**
+     * Directions spoken from the reader's point of view, not the sign's. "To your right" is
+     * actionable; "right arrow" is a description of a picture.
+     */
+    private val ARROW_GLYPHS = mapOf(
+        '→' to "to your right", '⟶' to "to your right", '➔' to "to your right",
+        '➜' to "to your right", '►' to "to your right", '▶' to "to your right",
+        '⇒' to "to your right", '↦' to "to your right",
+        '←' to "to your left", '⟵' to "to your left", '◄' to "to your left",
+        '◀' to "to your left", '⇐' to "to your left",
+        '↑' to "straight ahead", '⇑' to "straight ahead", '▲' to "straight ahead",
+        '↓' to "down", '⇓' to "down", '▼' to "down",
+        '↗' to "ahead and to your right", '↘' to "down and to your right",
+        '↖' to "ahead and to your left", '↙' to "down and to your left"
+    )
+
+    /** Typed equivalents, which appear on printed notices more often than the glyphs. */
+    private val ASCII_ARROWS = listOf(
+        "-->" to "to your right", "->" to "to your right", "=>" to "to your right",
+        "<--" to "to your left", "<-" to "to your left", "<=" to "to your left"
+    )
+
+    /**
+     * Words whose presence makes the whole reading a warning.
+     *
+     * Kept to things that are actually dangerous. "CONSTRUCTION" was in this list and turned
+     * an ordinary notice — "Please use the side entrance during construction" — into a
+     * warning, which is how a hazard prefix stops meaning anything. Likewise "EMERGENCY
+     * EXIT" and "FIRE EXIT" name the way OUT of danger; prefixing them with "Warning" tells
+     * the user the opposite of what the sign does.
+     */
+    private val HAZARD_WORDS = listOf(
+        "DANGER", "CAUTION", "HAZARD", "HIGH VOLTAGE", "FLAMMABLE", "TOXIC",
+        "KEEP OUT", "NO ENTRY", "DO NOT ENTER", "WET FLOOR",
+        "BIOHAZARD", "EXPLOSIVE", "DEEP EXCAVATION", "CORROSIVE"
+    )
 
     /** About twenty seconds of speech; past that nobody is still listening. */
     private const val MAX_SPOKEN_CHARS = 400

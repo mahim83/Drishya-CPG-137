@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -56,10 +57,47 @@ class YoloObjectDetector(private val context: Context) {
     private var outputIsFloat = true
     private var outputScale = 1f
     private var outputZeroPoint = 0
+
+    // ── Signed vs unsigned quantization ──
+    // TFLite has TWO 8-bit types and they are not interchangeable. A UINT8 tensor stores
+    // 0..255, but ByteBuffer.get() hands back a SIGNED Kotlin Byte, so every value from 128
+    // up sign-extends to a negative number: a class score of 200 reads as -56 and the box
+    // is discarded. Treating "not float32" as one case therefore produced near-zero
+    // detections on a uint8 export while logging a cheerful "quant" — the exact silent
+    // failure this class was rewritten to stop assuming its way into.
+    private var inputIsUnsigned = false
+    private var outputIsUnsigned = false
     private var labels: List<String> = emptyList()
 
+    /**
+     * Serializes every touch of [interpreter] and the shape fields decoded alongside it.
+     *
+     * ── Why this is not optional ──
+     *
+     * A TFLite Interpreter is NOT thread-safe, and [scope] is Dispatchers.IO — a thread
+     * POOL. Model init and each frame's inference were both launched into it with nothing
+     * holding them apart, so two inferences whose timing overlapped ran `itp.run()` on the
+     * same interpreter concurrently. Device logs showed the result: repeated
+     * `Fatal signal 6 (SIGABRT)` inside libtensorflowlite_jni's NativeInterpreterWrapper_run,
+     * on threads named DefaultDispatch.
+     *
+     * The crashes were the loud half. The quiet half is worse: when two runs interleave
+     * without aborting, the output buffer is read while being written, so the per-class
+     * scores are torn garbage and the arg-max lands wherever. That is what surfaced as
+     * the detector "telling everything as person" — person is class index 0, the first
+     * thing a scan of a corrupted score row settles on.
+     *
+     * The camera lane only asks for a detection every 600 ms and inference averages
+     * ~113 ms, which is why this stayed rare enough to look intermittent rather than
+     * broken: it needed a frame to land while a slow one (thermal throttling, memory
+     * pressure) was still running.
+     */
+    private val interpreterMutex = kotlinx.coroutines.sync.Mutex()
+
     init {
-        scope.launch { initTFLiteModel() }
+        // Held across init so a frame arriving mid-load cannot read half-written shape
+        // fields — numAttrs/numBoxes/outputAttrsFirst are decoded here and read there.
+        scope.launch { interpreterMutex.withLock { initTFLiteModel() } }
     }
 
     private fun initTFLiteModel() {
@@ -91,6 +129,7 @@ class YoloObjectDetector(private val context: Context) {
         inputSize = if (inputChannelsFirst) inShape[2] else inShape[1]
         inputIsFloat = inputTensor.dataType() == DataType.FLOAT32
         if (!inputIsFloat) {
+            inputIsUnsigned = inputTensor.dataType() == DataType.UINT8
             inputScale = inputTensor.quantizationParams().scale
             inputZeroPoint = inputTensor.quantizationParams().zeroPoint
         }
@@ -102,6 +141,7 @@ class YoloObjectDetector(private val context: Context) {
         numBoxes = if (outputAttrsFirst) outShape[2] else outShape[1]
         outputIsFloat = outputTensor.dataType() == DataType.FLOAT32
         if (!outputIsFloat) {
+            outputIsUnsigned = outputTensor.dataType() == DataType.UINT8
             outputScale = outputTensor.quantizationParams().scale
             outputZeroPoint = outputTensor.quantizationParams().zeroPoint
         }
@@ -144,12 +184,44 @@ class YoloObjectDetector(private val context: Context) {
             return
         }
 
-        val bitmap = imageProxy.toBitmap()
+        // ── The frame must be turned upright before the model sees it ──
+        //
+        // ImageProxy.toBitmap() hands back the SENSOR's orientation, and on a phone held
+        // normally the sensor is mounted 90° round — so this fed the detector a scene
+        // lying on its side. FaceRecognizer and VisionManager.uprightBitmap both already
+        // correct for imageInfo.rotationDegrees; this lane was the one that did not.
+        //
+        // It degrades detection rather than breaking it, which is why it survived: the
+        // model still fires on whatever it can make out, at confidences hovering just
+        // over the 0.45 threshold, and picks classes that match the SIDEWAYS shape. A
+        // standing bottle rotated 90° is a long horizontal object, so it came back as
+        // "bed", "keyboard" or "chair" — every one of them long and horizontal — while
+        // the upright bottle itself was never reported at all.
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        val raw = imageProxy.toBitmap()
         imageProxy.close() // Close early to free CameraX buffer
+        val bitmap = if (rotation == 0) raw else {
+            val matrix = android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }
+            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                .also { if (it !== raw) raw.recycle() }
+        }
 
         scope.launch {
             try {
-                val results = runInference(bitmap)
+                // tryLock, not withLock: if an inference is still running, this frame is
+                // already stale and QUEUEING it would only guarantee acting on old data
+                // once the backlog cleared. Dropping it is the same bargain CameraX makes
+                // upstream with STRATEGY_KEEP_ONLY_LATEST — always work on the newest
+                // frame, never on a queue of them.
+                if (!interpreterMutex.tryLock()) {
+                    onDetected(emptyList())
+                    return@launch
+                }
+                val results = try {
+                    runInference(bitmap)
+                } finally {
+                    interpreterMutex.unlock()
+                }
                 if (!DrishyaState.isSimulationMode) {
                     onDetected(results)
                 } else {
@@ -158,6 +230,12 @@ class YoloObjectDetector(private val context: Context) {
             } catch (e: Exception) {
                 Log.e(TAG, "Inference failed: ${e.message}")
                 onDetected(emptyList())
+            } finally {
+                // This lane runs for the whole life of the service, several frames a
+                // second. Leaving each full-resolution frame for the collector to find
+                // is avoidable heap churn on exactly the device class that can least
+                // afford it; the letterboxed copy inference works on is already freed.
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
         }
     }
@@ -225,6 +303,14 @@ class YoloObjectDetector(private val context: Context) {
             if (maxScore < CONFIDENCE_THRESHOLD) continue
 
             val label = labels.getOrNull(classIndex) ?: "object"
+            // Diagnostic: every class the MODEL is confident about, logged before the
+            // hazard gate drops the ones with no height. Without this there is no way to
+            // tell "the model never saw it" from "it was seen and then filtered", which
+            // are opposite problems with opposite fixes.
+            if (DETECTION_DEBUG) {
+                Log.d(TAG, "raw detection: %s %.2f (hazard=%b)"
+                    .format(label, maxScore, HAZARD_HEIGHTS.containsKey(label)))
+            }
             val realHeight = HAZARD_HEIGHTS[label] ?: continue // not a hazard class → skip
 
             var h = outputValue(output, 3, box)
@@ -338,8 +424,15 @@ class YoloObjectDetector(private val context: Context) {
         return buf
     }
 
-    private fun quantize(value: Float): Byte =
-        ((value / inputScale) + inputZeroPoint).toInt().coerceIn(-128, 255).toByte()
+    /**
+     * Clamped to the range the tensor's OWN type can hold. The old single range of
+     * -128..255 belonged to neither type: it let an int8 tensor receive 200, which wraps
+     * to -56 and feeds the model a dark pixel where a bright one was meant.
+     */
+    private fun quantize(value: Float): Byte {
+        val q = ((value / inputScale) + inputZeroPoint).toInt()
+        return if (inputIsUnsigned) q.coerceIn(0, 255).toByte() else q.coerceIn(-128, 127).toByte()
+    }
 
     /** Layout- and dtype-aware read of output[attr][box]. */
     private fun outputValue(output: ByteBuffer, attr: Int, box: Int): Float {
@@ -347,7 +440,9 @@ class YoloObjectDetector(private val context: Context) {
         return if (outputIsFloat) {
             output.getFloat(index * 4)
         } else {
-            (output.get(index).toInt() - outputZeroPoint) * outputScale
+            val raw = output.get(index).toInt()
+            val stored = if (outputIsUnsigned) raw and 0xFF else raw
+            (stored - outputZeroPoint) * outputScale
         }
     }
 
@@ -358,6 +453,9 @@ class YoloObjectDetector(private val context: Context) {
     }
 
     companion object {
+        /** Logs every above-threshold class before the hazard gate. Diagnostic only. */
+        private const val DETECTION_DEBUG = true
+
         private const val CONFIDENCE_THRESHOLD = 0.45f
 
         /** Boxes overlapping more than this are the same object detected twice. */
@@ -387,6 +485,13 @@ class YoloObjectDetector(private val context: Context) {
          * (The custom model's 'giraffe' and 'hot dog' are dataset artifacts, left out
          * deliberately so they can never be announced as obstacles.)
          */
+        // cat, dog, refrigerator, umbrella: muted on request, by removal from this map —
+        // it is the SAME gate the detection loop uses to decide whether something becomes
+        // a hazard at all (see the lookup a few lines above this class), so a removed
+        // entry disappears from both the spoken alert and the on-screen obstacle chip.
+        // That is deliberate, not a shortcut: this app's user cannot see the chip, so a
+        // class silenced from speech but still tracked visually would not be muted for
+        // them at all. Add or remove entries here to change what is muted.
         private val HAZARD_HEIGHTS = mapOf(
             "person" to 1.65f,
             "bicycle" to 1.0f,
@@ -395,8 +500,6 @@ class YoloObjectDetector(private val context: Context) {
             "bus" to 3.0f,
             "truck" to 3.0f,
             "bench" to 0.85f,
-            "cat" to 0.3f,
-            "dog" to 0.5f,
             "backpack" to 0.5f,
             "suitcase" to 0.6f,
             "chair" to 0.85f,
@@ -406,11 +509,40 @@ class YoloObjectDetector(private val context: Context) {
             "dining table" to 0.75f,
             "toilet" to 0.75f,
             "tv" to 0.6f,
-            "refrigerator" to 1.7f,
-            // Custom-model classes not in the stock hazard set:
             "bottle" to 0.25f,
-            "umbrella" to 0.85f,
-            "stop sign" to 0.75f
+            "stop sign" to 0.75f,
+
+            // ── Classroom / desk objects ──
+            //
+            // Chosen for HEIGHT as much as for relevance: distance here is derived from an
+            // object's real height against the fraction of frame height its box covers, so
+            // a flat object gives a tiny pixel height and a wildly wrong distance. That
+            // rules out the rest of the classroom vocabulary the model knows — keyboard
+            // (~3 cm), mouse (~4 cm), remote, scissors and cell phone are all detected
+            // perfectly well but cannot be RANGED, and announcing a confident-sounding
+            // distance that is off by metres is worse than saying nothing.
+            "laptop" to 0.25f,      // open screen
+            "book" to 0.22f,        // upright on a shelf or desk
+            "handbag" to 0.30f,     // the floor-clutter group, with backpack/suitcase
+            "cup" to 0.12f,         // marginal height, but knocking one over matters
+            "clock" to 0.30f,       // wall landmark
+            "sink" to 0.90f,        // labs and practical rooms; rim height
+
+            // ── Flat desk peripherals: APPARENT extent, not physical thickness ──
+            //
+            // Distance here is realHeight / (1.27 · boxHeightFraction), so the value must
+            // match what the bounding box actually spans in the image — and for something
+            // lying flat, seen from a standing or sitting angle, that is its DEPTH
+            // foreshortened, never its thickness. A keyboard is ~3 cm thick; feeding 0.03
+            // makes a keyboard filling 12% of frame height compute as 0.2 m, which the
+            // 0.3 m clamp then reports as "right in front of you" — a false collision
+            // warning for something sitting harmlessly on a desk.
+            //
+            // These figures put a keyboard/mouse at arm's length at roughly 0.9 m, which
+            // is about right. Distances for them stay coarser than for upright objects:
+            // the box height varies with viewing angle far more than a chair's does.
+            "keyboard" to 0.14f,
+            "mouse" to 0.07f
         )
     }
 }

@@ -7,8 +7,9 @@ import com.example.drishya.core.DrishyaState
 import com.example.drishya.core.TraceRecorder
 import com.example.drishya.speech.EarconPlayer
 import com.example.drishya.speech.SpeakerManager
-import com.example.drishya.speech.SpeechClass
+import com.example.drishya.voice.SpeechPriority
 import com.example.drishya.vision.VisionManager
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -86,6 +87,16 @@ class NavigationEngine(
     /** How long the outdoor lane may stay silent before it reassures the user. */
     private val OUTDOOR_REASSURE_INTERVAL_MS = 30_000L
 
+    /**
+     * How long before the SAME correction may be spoken again.
+     *
+     * Advice that CHANGES is never held back — a different turn is new information and the
+     * entire point of a correction. Only the identical sentence waits, which is what turned
+     * going the wrong way into an unbroken wall of speech: corrections are evaluated on every
+     * footstep, so an unchanging one was re-read roughly twice a second.
+     */
+    private val URGENT_REPEAT_MS = 8_000L
+
     /** Metres off the planned path before the user is considered to have left it. GPS in
      * a street canyon is routinely 10-20 m out, so the bar has to clear that noise. */
     private val OFF_ROUTE_THRESHOLD_M = 30.0f
@@ -128,6 +139,16 @@ class NavigationEngine(
     // route is active, proactively re-announce where they are and what's left.
     private var lastNavSpeechTimeMs = 0L
     private val PROGRESS_UPDATE_INTERVAL_MS = 15000L
+
+    /**
+     * How much closer the destination must be before the same route is read out again.
+     * Below this the user has not meaningfully moved, and repeating the distance is a
+     * countdown rather than guidance.
+     */
+    private val PROGRESS_REPORT_MIN_DELTA_M = 2.0f
+
+    /** Remaining distance at the last spoken progress report, for the gate above. */
+    private var lastReportedRemainingM: Float? = null
 
     /** Optional trace sink: goal activations and OCR fixes are the ground-truth markers
      * that offline replays measure position error against. */
@@ -216,11 +237,12 @@ class NavigationEngine(
             val destinationName = DrishyaState.activeGoal
             speakerManager.speak(
                 "You've arrived at $destinationName. Look around you for the entrance.",
-                SpeechClass.INSTRUCTION
+                SpeechPriority.NAVIGATION
             )
             DrishyaState.setNavigationGoal("NONE")
             lastAnnouncedDistance = -1f
             clearOutdoorRoute()
+            lastRerouteAtMs = 0L // journey over; the next one starts with a clean cooldown
             indoorRouter.resetPosition()
         } else if (outdoorSteps != null) {
             // A real route is guiding: its countdown and reassurance own the voice. The
@@ -234,7 +256,7 @@ class NavigationEngine(
             if (lastAnnouncedDistance < 0f || lastAnnouncedDistance - distance >= 25.0f) {
                 speakerManager.speak(
                     "${roundedDistancePhrase(distance)} to ${DrishyaState.activeGoal}, in a straight line.",
-                    SpeechClass.PROGRESS
+                    SpeechPriority.AMBIENT
                 )
                 lastAnnouncedDistance = distance
             }
@@ -397,11 +419,11 @@ class NavigationEngine(
             ?.let { ", heading ${OutdoorHeading.compassPoint(it.degrees)}" } ?: ""
         speakOutdoor(
             "Keep going for ${roundedDistancePhrase(d[0])}$facing.",
-            SpeechClass.PROGRESS
+            SpeechPriority.AMBIENT
         )
     }
 
-    private fun speakOutdoor(text: String, klass: SpeechClass = SpeechClass.INSTRUCTION) {
+    private fun speakOutdoor(text: String, klass: SpeechPriority = SpeechPriority.NAVIGATION) {
         lastOutdoorSpeechMs = System.currentTimeMillis()
         speakerManager.speak(text, klass)
         DrishyaState.updateInstruction(text)
@@ -442,7 +464,13 @@ class NavigationEngine(
         maneuverStage.clear()
         DrishyaState.clearOutdoorRoute()
         offRouteFixes = 0
-        lastRerouteAtMs = 0L
+        // NOT lastRerouteAtMs. This runs at the top of fetchOutdoorRoute, which is what a
+        // reroute itself calls — so zeroing the stamp here wiped the cooldown that
+        // checkOffRoute had just set, moments before, to rate-limit exactly this. The
+        // limit never applied: someone walking a footpath the routing data doesn't know
+        // heard "You're off the route. Recalculating." every few seconds, with a network
+        // round trip behind each one. The stamp is cleared where a genuinely NEW journey
+        // starts (see reset and the arrival branch) instead.
     }
 
     /**
@@ -477,7 +505,7 @@ class NavigationEngine(
         offRouteFixes = 0
         rerouteInFlight = true
         Log.i(TAG, "Off route by ${deviation.roundToInt()} m — recalculating")
-        speakerManager.speak("You're off the route. Recalculating.", SpeechClass.INSTRUCTION)
+        speakerManager.speak("You're off the route. Recalculating.", SpeechPriority.NAVIGATION)
         fetchOutdoorRoute()
     }
 
@@ -630,7 +658,7 @@ class NavigationEngine(
         // guidance to real footpath turn-by-turn via the routing server (offline-safe: on
         // any failure outdoorSteps stays null and the GPS distance loop guides as before).
         if (DrishyaState.destinationLatitude != 0.0 || DrishyaState.destinationLongitude != 0.0) {
-            speakerManager.speak("Navigating to ${DrishyaState.activeGoal.lowercase()}", SpeechClass.INSTRUCTION)
+            speakerManager.speak("Navigating to ${DrishyaState.activeGoal.lowercase()}", SpeechPriority.NAVIGATION)
             traceRecorder?.goal(System.currentTimeMillis(), DrishyaState.activeGoal)
             fetchOutdoorRoute()
             return
@@ -646,7 +674,7 @@ class NavigationEngine(
             }
             // The user repeated the destination they're already walking to — they're
             // asking "where am I?", so give a progress report instead of replanning.
-            speakProgressReport(SpeechClass.INSTRUCTION)
+            speakProgressReport(SpeechPriority.NAVIGATION)
             return
         }
         handleIndoorNavigation()
@@ -657,7 +685,7 @@ class NavigationEngine(
      * remaining turns measured from the direction they are facing right now. Used when
      * the user repeats the active goal command and for periodic silence-breaking updates.
      */
-    private fun speakProgressReport(klass: SpeechClass = SpeechClass.PROGRESS) {
+    private fun speakProgressReport(klass: SpeechPriority = SpeechPriority.AMBIENT) {
         val destName = indoorRouter.finalDestinationName()
         val remaining = indoorRouter.remainingDistance()
         if (destName == null || remaining == null) {
@@ -670,6 +698,38 @@ class NavigationEngine(
             completeArrival(guidance)
             return
         }
+
+        // ── A distance is not sayable when we have lost the user ──
+        //
+        // This used to prefix EVERY report with "about 9 meters remaining to washroom",
+        // including when the guidance behind it was "Stop. You may have gone the wrong way,
+        // and I have lost track of where you are." Those two sentences contradict each
+        // other: the remaining distance is computed from a position the very next clause
+        // admits is unknown. Stating it anyway is worse than saying nothing, because a
+        // blind user has no second source to check it against.
+        if (guidance.urgent) {
+            speakUrgent(guidance)
+            return
+        }
+
+        // ── A progress report needs PROGRESS ──
+        //
+        // This fired on the timer alone, so it re-read the route every 15 s whether or not
+        // the user had covered any ground — "three metres remaining", "two metres",
+        // "one metre" to somebody standing still. Repeating a distance the user has not
+        // travelled is not guidance, it is a countdown they cannot act on, and it teaches
+        // them to stop listening.
+        //
+        // Anything genuinely new still speaks regardless of this gate: arrival, urgent
+        // corrections and turn instructions all return before reaching here.
+        val previous = lastReportedRemainingM
+        if (previous != null && abs(previous - remaining) < PROGRESS_REPORT_MIN_DELTA_M &&
+            guidance.instructionText == lastIndoorDirections
+        ) {
+            return
+        }
+        lastReportedRemainingM = remaining
+
         val meters = remaining.roundToInt().coerceAtLeast(1)
         val unit = if (meters == 1) "meter" else "meters"
         // Current instruction only, plus a one-word hint of the next turn — not the whole
@@ -707,10 +767,10 @@ class NavigationEngine(
     }
 
     /** Speaks a navigation announcement and stamps the time for the periodic-update timer. */
-    private fun speakNav(text: String, klass: SpeechClass = SpeechClass.INSTRUCTION, onDone: (() -> Unit)? = null) {
+    private fun speakNav(text: String, klass: SpeechPriority = SpeechPriority.NAVIGATION, onDone: (() -> Unit)? = null) {
         lastNavSpeechTimeMs = System.currentTimeMillis()
         DrishyaState.updateInstruction(text)
-        speakerManager.speak(text, klass, onDone)
+        speakerManager.speak(text, klass, onDone = onDone)
     }
 
     /**
@@ -718,14 +778,43 @@ class NavigationEngine(
      * microphone open (beep + listen) AFTER the announcement finishes, so the user can
      * answer "say your destination again" without having to find and tap the screen.
      */
+    /** Holds back identical corrections; see RepeatGate for why only identical ones. */
+    private val urgentGate = com.example.drishya.voice.RepeatGate(URGENT_REPEAT_MS)
+
+    /** True once the mic has been offered for the CURRENT lost episode. */
+    private var offeredMicWhileLost = false
+
+    /**
+     * Speaks a correction — at most once per [URGENT_REPEAT_MS] for the same advice.
+     *
+     * This had no rate limit at all, and [handleIndoorNavigation] runs on EVERY FOOTSTEP.
+     * Someone who had gone the wrong way therefore heard the entire correction re-read twice
+     * a second, which is what was reported: a wall of speech that never stops. Worse, while
+     * lost it re-opened the microphone after every repetition, so each new correction
+     * superseded the session the last one had just started — the user could not get a word
+     * in, which is the exact moment they most need to.
+     *
+     * Advice that CHANGES is spoken immediately: a different turn is new information and the
+     * whole point of a correction. Only the identical sentence is held back.
+     */
     private fun speakUrgent(guidance: IndoorGuidance) {
+        if (!urgentGate.allow(guidance.instructionText)) return
+
         earconPlayer?.attention()
-        if (indoorRouter.isLost()) {
+        if (indoorRouter.isLost() && !offeredMicWhileLost) {
+            // Offer the mic ONCE per episode, not after every correction.
+            offeredMicWhileLost = true
             speakNav(guidance.instructionText) { DrishyaState.onVoiceCaptureRequested?.invoke() }
         } else {
             speakNav(guidance.instructionText)
         }
         lastIndoorDirections = guidance.instructionText
+    }
+
+    /** Back on track: the next thing to go wrong deserves an immediate correction. */
+    private fun clearUrgentState() {
+        urgentGate.reset()
+        offeredMicWhileLost = false
     }
 
     /** Announces arrival and tears the finished route down in one place. */
@@ -800,9 +889,14 @@ class NavigationEngine(
             // Corrections lead with a short attention tone — it lands ~300ms before the
             // TTS engine produces its first syllable, buying the user reaction time.
             speakUrgent(guidance)
-        } else if (guidance.instructionText != lastIndoorDirections) {
-            speakNav(guidance.instructionText)
-            lastIndoorDirections = guidance.instructionText
+        } else {
+            // Back on the route: a later correction should land straight away rather than
+            // being held back by the cooldown from this one.
+            clearUrgentState()
+            if (guidance.instructionText != lastIndoorDirections) {
+                speakNav(guidance.instructionText)
+                lastIndoorDirections = guidance.instructionText
+            }
         }
     }
 
@@ -866,6 +960,7 @@ class NavigationEngine(
         lastOcrCalibrationTimes.clear()
         lastKnownIndoorGoal = null
         clearOutdoorRoute()
+        lastRerouteAtMs = 0L
         indoorRouter.resetPosition()
     }
 }

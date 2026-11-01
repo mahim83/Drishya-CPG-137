@@ -11,13 +11,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Sends a floor-plan photo to the Gemini 2.5 Flash API (free tier) and returns the
- * model's raw JSON map description. Uses plain HttpURLConnection — same HTTP approach
- * as the rest of the codebase, no new dependencies.
+ * Sends a floor-plan photo to OpenAI's vision model and returns the model's raw JSON map
+ * description. Uses plain HttpURLConnection — same HTTP approach as the rest of the
+ * codebase, no new dependencies.
+ *
+ * The image travels as a base64 `data:` URI inside an `image_url` content part, and JSON
+ * is enforced at the API level via `response_format`, not just by prompt wording.
  *
  * The API key is supplied per call (entered once in the Map screen and held in app
- * preferences) — it is never hardcoded and never baked into the APK. JSON output is
- * enforced at the API level via response_mime_type, not just by prompt wording.
+ * preferences) — it is never hardcoded and never baked into the APK.
  *
  * Privacy note: this is the one feature that sends data (the floor-plan photo) off the
  * device; the rest of Drishya's navigation is fully offline. Used only during setup.
@@ -56,15 +58,7 @@ class MapIngestionClient {
     ) {
         scope.launch {
             val result = try {
-                var r = request(apiKey, imageBytes, mimeType, PRIMARY_MODEL)
-                // Model names rotate (verified live: gemini-2.5-flash 404s for new keys).
-                // The "-latest" alias should always work; if it ever doesn't, retry once
-                // on a pinned current model before surfacing an error.
-                if (r is Result.Failure && r.kind == FailureKind.HTTP && r.detail.contains("404")) {
-                    Log.w(TAG, "$PRIMARY_MODEL unavailable — retrying with $FALLBACK_MODEL")
-                    r = request(apiKey, imageBytes, mimeType, FALLBACK_MODEL)
-                }
-                r
+                request(apiKey, imageBytes, mimeType, VISION_MODEL)
             } catch (e: Exception) {
                 Log.w(TAG, "Floor plan ingestion failed: ${e.message}")
                 Result.Failure(FailureKind.NETWORK, e.message ?: "network error")
@@ -82,18 +76,21 @@ class MapIngestionClient {
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
             // Key goes in a header, not the URL, so it never lands in request logs.
-            connection.setRequestProperty("x-goog-api-key", apiKey)
+            connection.setRequestProperty("Authorization", "Bearer $apiKey")
 
-            val body = buildRequestBody(imageBytes, mimeType)
+            val body = buildRequestBody(imageBytes, mimeType, model)
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
 
             val code = connection.responseCode
+            // 429 covers both OpenAI rate limits and billing/quota exhaustion — same
+            // situation from the user's point of view (wait, retry), so it must not
+            // surface as a bare HTTP error they can do nothing with.
             if (code == 429) {
-                return Result.Failure(FailureKind.QUOTA, "free-tier rate limit reached")
+                return Result.Failure(FailureKind.QUOTA, "rate limit or quota reached")
             }
             if (code != 200) {
                 val detail = connection.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                Log.w(TAG, "Gemini HTTP $code: ${detail.take(300)}")
+                Log.w(TAG, "OpenAI HTTP $code: ${detail.take(300)}")
                 return Result.Failure(FailureKind.HTTP, "HTTP $code")
             }
 
@@ -110,13 +107,17 @@ class MapIngestionClient {
     }
 
     companion object {
-        // "-latest" alias tracks Google's current flash model, so retired model names
-        // (the fate of gemini-2.5-flash, verified live 2026-07) can't break ingestion.
-        private const val PRIMARY_MODEL = "gemini-flash-latest"
-        private const val FALLBACK_MODEL = "gemini-3.5-flash"
+        /**
+         * Cheap, fast, vision-capable chat model — plenty for reading room labels off a
+         * floor-plan photo. Not a reasoning model, so no `reasoning_effort` param.
+         */
+        private const val VISION_MODEL = "gpt-4o-mini"
 
-        private fun endpointFor(model: String) =
-            "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+        /** Completion ceiling; see the token note in [buildRequestBody]. */
+        private const val MAX_COMPLETION_TOKENS = 4096
+
+        private fun endpointFor(@Suppress("UNUSED_PARAMETER") model: String) =
+            "https://api.openai.com/v1/chat/completions"
 
         /**
          * The exact ingestion prompt (per spec), extended with an aliases request so the
@@ -137,37 +138,42 @@ class MapIngestionClient {
             Additionally, each landmark node may include an "aliases" array of common spoken synonyms for that room (for example ["TOILET","RESTROOM"] for a washroom). Junction nodes are corridor intersections without labels.
         """.trimIndent()
 
-        /** Builds the generateContent request. Visible for tests. */
-        fun buildRequestBody(imageBytes: ByteArray, mimeType: String): String {
-            val imagePart = JSONObject().put(
-                "inline_data",
-                JSONObject()
-                    .put("mime_type", mimeType)
-                    .put("data", Base64.getEncoder().encodeToString(imageBytes))
-            )
-            val textPart = JSONObject().put("text", SYSTEM_PROMPT)
-            val contents = JSONArray().put(
-                JSONObject().put("parts", JSONArray().put(textPart).put(imagePart))
-            )
-            val generationConfig = JSONObject()
-                .put("response_mime_type", "application/json") // JSON enforced by the API
-                .put("temperature", 0.1) // map extraction wants determinism, not creativity
+        /** Builds the chat-completions request. Visible for tests. */
+        fun buildRequestBody(
+            imageBytes: ByteArray,
+            mimeType: String,
+            model: String = VISION_MODEL
+        ): String {
+            // OpenAI takes the image as a data: URI in an image_url part, not as a separate
+            // inline_data blob the way Gemini did.
+            val encoded = Base64.getEncoder().encodeToString(imageBytes)
+            val imagePart = JSONObject()
+                .put("type", "image_url")
+                .put("image_url", JSONObject().put("url", "data:$mimeType;base64,$encoded"))
+            val textPart = JSONObject()
+                .put("type", "text")
+                .put("text", SYSTEM_PROMPT)
+            val message = JSONObject()
+                .put("role", "user")
+                .put("content", JSONArray().put(textPart).put(imagePart))
             return JSONObject()
-                .put("contents", contents)
-                .put("generationConfig", generationConfig)
+                .put("model", model)
+                .put("messages", JSONArray().put(message))
+                // JSON enforced by the API, so a stray sentence can't break parsing.
+                .put("response_format", JSONObject().put("type", "json_object"))
+                .put("temperature", 0.1) // map extraction wants determinism, not creativity
+                .put("max_tokens", MAX_COMPLETION_TOKENS)
                 .toString()
         }
 
-        /** Pulls the model's text out of the generateContent envelope. Visible for tests. */
+        /** Pulls the model's text out of the chat-completions envelope. Visible for tests. */
         fun extractModelText(responseBody: String): String? {
             return try {
                 JSONObject(responseBody)
-                    .getJSONArray("candidates")
+                    .getJSONArray("choices")
                     .getJSONObject(0)
-                    .getJSONObject("content")
-                    .getJSONArray("parts")
-                    .getJSONObject(0)
-                    .getString("text")
+                    .getJSONObject("message")
+                    .getString("content")
             } catch (e: Exception) {
                 null
             }

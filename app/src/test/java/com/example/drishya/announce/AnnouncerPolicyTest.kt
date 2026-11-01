@@ -35,12 +35,37 @@ class AnnouncerPolicyTest {
         world.noteObstacle(obstacle(label, to))
     }
 
-    // ── The core promise: standing still means silence ──
+    // ── Standing still means silence ON A ROUTE; off one, pointing is asking ──
 
     @Test
-    fun `stationary and idle - nearby obstacle is not spoken`() {
+    fun `stationary while navigating - nearby obstacle is not spoken`() {
+        // On a route, guidance owns the voice and something beside a stationary user is
+        // not about to be walked into. Movement is what makes presence worth saying.
         world.noteObstacle(obstacle("chair", 1.2f))
-        assertNull(policy.tick(navigating = false))
+        assertNull(policy.tick(navigating = true))
+    }
+
+    @Test
+    fun `stationary and idle - holding the camera on something names it`() {
+        // Off a route there is no movement signal to wait for, and requiring one had the
+        // intent backwards: someone holding the camera on an object is ASKING what it is.
+        // The app used to answer with silence while the on-screen chip — which its blind
+        // user cannot see — named the object perfectly well.
+        world.noteObstacle(obstacle("chair", 1.2f))
+        val decision = policy.tick(navigating = false)
+        assertNotNull(decision)
+        assertTrue(decision!!.text.startsWith("Chair"))
+    }
+
+    @Test
+    fun `naming what is in front does not become narration`() {
+        // The relaxed gate must not turn into chatter: an object already named stays
+        // silent until it is materially closer or has been out of view.
+        world.noteObstacle(obstacle("chair", 1.2f))
+        assertNotNull(policy.tick(navigating = false))
+        now += 5_000L
+        world.noteObstacle(obstacle("chair", 1.2f))
+        assertNull("an unmoved object must not be re-announced", policy.tick(navigating = false))
     }
 
     @Test
@@ -115,6 +140,39 @@ class AnnouncerPolicyTest {
         // Same label re-alerting is throttled.
         world.noteObstacle(obstacle("chair", 0.9f))
         assertNull(policy.tick(navigating = true))
+    }
+
+    @Test
+    fun `a calm scene mention does not muzzle an imminent collision behind it`() {
+        // The ambient tier and the emergency tier used to share one 8-second floor, so the
+        // least important thing the app says could silence the most important one. Someone
+        // told about a chair and then stepping into a pole must hear about the pole.
+        world.noteStep()
+        world.noteObstacle(obstacle("chair", 2.0f))
+        val ambient = policy.tick(navigating = false)
+        assertNotNull("Expected the calm scene mention first", ambient)
+        assertFalse(ambient!!.urgent)
+
+        now += 2_000 // still well inside the ambient floor
+        world.noteStep()
+        closingObstacle("pole", 2.0f, 0.8f) // a different, genuinely closing hazard
+        val emergency = policy.tick(navigating = false)
+        assertNotNull("An imminent collision must not wait out the ambient floor", emergency)
+        assertTrue(emergency!!.urgent)
+        assertTrue(emergency.text.startsWith("Pole"))
+    }
+
+    @Test
+    fun `emergencies still keep their own floor so one hazard cannot machine-gun`() {
+        world.noteStep()
+        closingObstacle("pole", 2.0f, 0.8f)
+        assertTrue(policy.tick(navigating = false)!!.urgent)
+
+        // A second, closer hazard moments later is held by the emergency floor.
+        now += 1_000
+        world.noteStep()
+        closingObstacle("bollard", 2.0f, 0.7f)
+        assertNull(policy.tick(navigating = false))
     }
 
     // ── Faces ──

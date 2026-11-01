@@ -164,7 +164,7 @@ class IndoorRouterTest {
         val lost = router.getGuidance()
         assertTrue(lost.urgent)
         assertTrue(router.isLost())
-        assertTrue(lost.instructionText.startsWith("Stop. You may have gone the wrong way"))
+        assertTrue(lost.instructionText.startsWith("Stop. I've lost track of where you are"))
     }
 
     // ── Closed loop: veer + LOST on a straight leg ──
@@ -187,7 +187,7 @@ class IndoorRouterTest {
         assertTrue(router.isLost())
         val g = router.getGuidance()
         assertTrue(g.urgent)
-        assertTrue(g.instructionText.startsWith("Stop. You may have gone the wrong way"))
+        assertTrue(g.instructionText.startsWith("Stop. I've lost track of where you are"))
         // Steps while lost must not move the estimate.
         router.recordStep(0.5f, 0f)
         assertEquals(0f, router.currentY, 0.001f)
@@ -249,14 +249,47 @@ class IndoorRouterTest {
     }
 
     @Test
-    fun `ocr fix measures stride length from steps walked`() {
+    fun `ocr fix measures stride length from the distance actually walked`() {
         var calibrated: Float? = null
         router.onStrideCalibrated = { calibrated = it }
         router.setGoal("WASHROOM")
-        repeat(4) { router.recordStep(0.5f, 0f) } // estimate at (0, 2)
-        router.recalibratePosition("JUNCTION_Y5") // truth: (0, 5) → 3m over 4 steps
+        // The estimate advances 0.5 m per step and lands at (0, 2); the sign says the user
+        // is really at (0, 3). What matters is the walk from the last TRUE position — the
+        // anchor at (0, 0) — so 3 m over 4 steps.
+        repeat(4) { step(0f) }
+        router.recalibratePosition("JUNCTION_Y3")
         assertNotNull(calibrated)
         assertEquals(0.75f, calibrated!!, 0.01f)
+    }
+
+    @Test
+    fun `stride is still measured when the position estimate was exactly right`() {
+        // The discriminating case. Measuring the estimate's ERROR gives zero here and
+        // throws the sample away, so a perfectly-tracking user could never calibrate —
+        // yet this is the walk whose stride we know most precisely.
+        var calibrated: Float? = null
+        router.onStrideCalibrated = { calibrated = it }
+        router.setGoal("WASHROOM")
+        repeat(6) { step(0f) } // estimate at (0, 3) — dead on
+        router.recalibratePosition("JUNCTION_Y3") // truth: (0, 3), 3 m over 6 steps
+        assertNotNull(calibrated)
+        assertEquals(0.5f, calibrated!!, 0.01f)
+    }
+
+    @Test
+    fun `stride is measured from the previous fix, not from the session anchor`() {
+        val samples = mutableListOf<Float>()
+        router.onStrideCalibrated = { samples.add(it) }
+        router.setGoal("STAIRS") // straight corridor: every junction is on the route
+        repeat(6) { step(0f) }
+        router.recalibratePosition("JUNCTION_Y3") // (0,3): 3 m over 6 steps = 0.5
+        // The fix snapped the estimate onto the junction, so the first step here has
+        // nowhere to advance and is not counted — five of these six are. Measuring the
+        // estimate's error would report ~0.5 again; the user in fact covered the 5 m
+        // from the last sign.
+        repeat(6) { step(0f) }
+        router.recalibratePosition("JUNCTION_Y8") // (0,8): 5 m over 5 counted steps = 1.0
+        assertEquals(listOf(0.5f, 1.0f), samples.map { kotlin.math.round(it * 100) / 100f })
     }
 
     // ── Heading continuity across chained goals ──

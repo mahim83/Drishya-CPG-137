@@ -16,6 +16,16 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
+    <!--
+        Without this the phone's power manager freezes Drishya while the screen is on but the
+        app is in the background — verified on the field OnePlus, whose ColorOS logged
+        "freeze uid: … com.example.drishya … scene: LcdOn". A frozen process gets no camera
+        frames, no speech recognition and no network, so navigation, reading text and the
+        wake word all stop at once with no error anywhere. For an app whose entire purpose is
+        to keep working with the phone in a pocket, being frozen is total failure.
+    -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <uses-feature android:name="android.hardware.camera" android:required="true" />
 
     <application

@@ -97,7 +97,7 @@ private sealed class IngestState {
 }
 
 /**
- * "AI Floor Plan Studio": a sighted assistant photographs a floor plan, Gemini turns it
+ * "AI Floor Plan Studio": a sighted assistant photographs a floor plan, OpenAI's vision model turns it
  * into a navigation graph, and — after strict validation — it joins the map library and
  * becomes the active map. The API key ships in BuildConfig (from local.properties), so
  * the user is never asked for it; a manual field appears only if no key was baked in.
@@ -120,8 +120,8 @@ fun RenderMapTab(
     val prefs = remember { context.getSharedPreferences("drishya_prefs", Context.MODE_PRIVATE) }
 
     // Key resolution: user override in prefs (rare) → baked BuildConfig key (normal).
-    var manualKey by remember { mutableStateOf(prefs.getString(PREF_GEMINI_KEY, "") ?: "") }
-    val resolvedKey = manualKey.ifBlank { BuildConfig.GEMINI_API_KEY }
+    var manualKey by remember { mutableStateOf(prefs.getString(PREF_OPENAI_KEY, "") ?: "") }
+    val resolvedKey = manualKey.ifBlank { BuildConfig.OPENAI_API_KEY }
     val keyReady = resolvedKey.isNotBlank()
 
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
@@ -287,8 +287,6 @@ fun RenderMapTab(
             modifier = Modifier.fillMaxWidth(),
             icon = Icons.Filled.Place,
             title = "AI Floor Plan Studio",
-            subtitle = "Photograph a floor plan and the AI builds the walking map. " +
-                "Navigation itself stays fully offline.",
             trailing = {
                 StatusChip(
                     text = if (keyReady) "AI READY" else "NO KEY",
@@ -341,9 +339,9 @@ fun RenderMapTab(
                 value = manualKey,
                 onValueChange = {
                     manualKey = it
-                    prefs.edit().putString(PREF_GEMINI_KEY, it.trim()).apply()
+                    prefs.edit().putString(PREF_OPENAI_KEY, it.trim()).apply()
                 },
-                label = { Text("Gemini API key (aistudio.google.com)") },
+                label = { Text("OpenAI API key (platform.openai.com)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -356,9 +354,7 @@ fun RenderMapTab(
             palette = palette,
             modifier = Modifier.fillMaxWidth(),
             icon = Icons.Filled.Place,
-            title = "Record by walking",
-            subtitle = "Walk your building once and name each place out loud. Distances are " +
-                "measured from your own steps, so they're exact — and it works with no floor plan."
+            title = "Record by walking"
         ) {
             // Live state while a walk is in progress. A spoken confirmation is heard once
             // and gone; this is what tells the user — at any moment, without asking — that
@@ -444,13 +440,6 @@ fun RenderMapTab(
                             modifier = Modifier.weight(1f)
                         ) { Text("Cancel") }
                     }
-
-                    Text(
-                        text = "Say “mark kitchen” to name where you're standing. " +
-                            "No wake word needed while recording.",
-                        color = textSecondary,
-                        fontSize = 11.sp
-                    )
                 }
                 Spacer(modifier = Modifier.height(12.dp))
             }
@@ -464,73 +453,6 @@ fun RenderMapTab(
                 Spacer(modifier = Modifier.height(12.dp))
             }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(palette.surfaceSubtle)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(9.dp)
-            ) {
-                SectionLabel(text = "HOW TO RECORD", palette = palette)
-                RecorderStep(
-                    1,
-                    "Hold the phone flat against your chest, screen facing out. " +
-                        "Direction comes from the phone, so swinging it in your hand blurs every turn.",
-                    palette
-                )
-                RecorderStep(
-                    2,
-                    "Stand where you normally come in, facing into the building. " +
-                        "That spot becomes the Entrance — you don't name it yourself.",
-                    palette
-                )
-                RecorderStep(
-                    3,
-                    "Tap “Start recording here”, or trigger the mic and say “start mapping”.",
-                    palette
-                )
-                RecorderStep(
-                    4,
-                    "Walk to each place at a normal pace, stop, then say “mark kitchen”. " +
-                        "No wake word is needed once recording has started.",
-                    palette
-                )
-                RecorderStep(
-                    5,
-                    "Listen to the distance it reads back. If it says 4 metres where you " +
-                        "walked 7, the stride estimate is off and the walk is worth redoing.",
-                    palette
-                )
-                RecorderStep(
-                    6,
-                    "Walk back to a place you already marked and name it again. " +
-                        "That closes the loop and cancels the drift built up along the way.",
-                    palette
-                )
-                RecorderStep(
-                    7,
-                    "Say “finish mapping”, or tap Finish & save. It becomes your active map.",
-                    palette
-                )
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = "Turns are recorded for you — walk the corridor as you normally would and " +
-                    "its corners are kept, so guidance can tell you where to turn instead of " +
-                    "sending you diagonally through a wall.",
-                color = textSecondary,
-                fontSize = 11.sp,
-                lineHeight = 16.sp
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "“Stop mapping” and “finish mapping” both SAVE. Only “discard mapping” " +
-                    "throws the walk away — and “undo” brings it back if that was a mistake.",
-                color = textSecondary,
-                fontSize = 11.sp,
-                lineHeight = 16.sp
-            )
         }
 
         // ── New map ──
@@ -538,65 +460,8 @@ fun RenderMapTab(
             palette = palette,
             modifier = Modifier.fillMaxWidth(),
             icon = Icons.Filled.Add,
-            title = "Create from a floor plan",
-            subtitle = "One photo per floor. Rooms are read from their printed labels."
+            title = "Create from a floor plan"
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(palette.surfaceSubtle)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(9.dp)
-            ) {
-                SectionLabel(text = "HOW TO CREATE", palette = palette)
-                RecorderStep(
-                    1,
-                    "Find a printed floor plan — a fire-escape board, a lobby directory, " +
-                        "or a builder's drawing.",
-                    palette
-                )
-                RecorderStep(
-                    2,
-                    "Photograph it straight on, filling the frame, with the room labels " +
-                        "readable. Angled or blurred labels are the usual reason this fails.",
-                    palette
-                )
-                RecorderStep(
-                    3,
-                    "Tap the box below to choose the photo, then Compile. " +
-                        "The AI reads the rooms and the corridors joining them.",
-                    palette
-                )
-                RecorderStep(
-                    4,
-                    "Check the result: it lists the places it found and any it skipped for " +
-                        "not connecting to anything.",
-                    palette
-                )
-                RecorderStep(
-                    5,
-                    "Open “View map + floor plan” on the saved entry and compare the drawing " +
-                        "with your photo. That is the only way to catch a misread plan.",
-                    palette
-                )
-                RecorderStep(
-                    6,
-                    "Walk the main route once to check the distances. They are proportions " +
-                        "the AI inferred from the drawing, not measurements.",
-                    palette
-                )
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = "Needs a printed plan and a working connection. Recording by walking " +
-                    "needs neither, and its distances are your own measured strides — so for " +
-                    "a home, walk it instead.",
-                color = textSecondary,
-                fontSize = 11.sp,
-                lineHeight = 16.sp
-            )
-            Spacer(modifier = Modifier.height(14.dp))
 
             val bmp = previewBitmap
             Box(
@@ -662,14 +527,6 @@ fun RenderMapTab(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Straight-on, with readable room labels",
-                            color = textSecondary,
-                            fontSize = 11.sp,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 16.dp)
                         )
                     }
                 }
@@ -867,8 +724,7 @@ fun RenderMapTab(
 
         if (savedMaps.isEmpty()) {
             EmptyState(
-                text = "Floor plans you process are saved here — keep one map per place " +
-                    "(home, hostel, department) and switch between them any time.",
+                text = "No saved maps yet.",
                 palette = palette
             )
         }
@@ -877,7 +733,7 @@ fun RenderMapTab(
     }
 }
 
-private const val PREF_GEMINI_KEY = "gemini_api_key"
+private const val PREF_OPENAI_KEY = "openai_api_key"
 
 /** Display name for the map bundled in assets — shown wherever the active map is named. */
 private const val BUNDLED_MAP_NAME = "Built-in demo map"
@@ -1126,35 +982,6 @@ private fun SavedMapCanvas(
                 )
             }
         }
-    }
-}
-
-/** One numbered instruction in the walk-to-record explainer. */
-@Composable
-private fun RecorderStep(number: Int, text: String, palette: DrishyaPalette) {
-    Row(verticalAlignment = Alignment.Top) {
-        Box(
-            modifier = Modifier
-                .size(20.dp)
-                .clip(CircleShape)
-                .background(palette.accent.copy(alpha = 0.15f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = number.toString(),
-                color = palette.accent,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-        Spacer(modifier = Modifier.width(10.dp))
-        Text(
-            text = text,
-            color = palette.textPrimary,
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
-            modifier = Modifier.padding(top = 2.dp)
-        )
     }
 }
 

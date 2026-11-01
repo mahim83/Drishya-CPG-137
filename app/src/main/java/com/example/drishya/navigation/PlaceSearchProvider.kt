@@ -161,6 +161,12 @@ class PlaceSearchProvider {
                 val location = entry.optJSONObject("location") ?: continue
                 val lat = location.optDouble("latitude")
                 val lng = location.optDouble("longitude")
+                // optDouble yields NaN for a missing field, and distanceBetween THROWS on
+                // NaN — so one malformed entry aborted the whole parse and the user was
+                // told the place doesn't exist when seven good results had already been
+                // read. A coordinate that isn't a number is also not somewhere anyone can
+                // be walked to, so the entry is skipped rather than carried forward.
+                if (lat.isNaN() || lng.isNaN()) continue
                 val name = entry.optJSONObject("displayName")?.optString("text")
                     ?.takeIf { it.isNotBlank() }
                     ?: entry.optString("formattedAddress").takeIf { it.isNotBlank() }
@@ -174,6 +180,81 @@ class PlaceSearchProvider {
             }
             // Nearest first: for someone walking, "which one is closest" is the question.
             return results.sortedBy { it.distanceM ?: Float.MAX_VALUE }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /**
+     * Where the user is, in words. Delivers a speech-ready short address, or null.
+     *
+     * This is the missing half of "where am I". The app already had a fix accurate to a few
+     * metres and could only answer with how far away the destination was — so someone who
+     * was lost, which is exactly when the question gets asked, learned nothing at all.
+     */
+    fun describeLocation(lat: Double, lng: Double, onResult: (String?) -> Unit) {
+        if (!isAvailable || (lat == 0.0 && lng == 0.0)) {
+            onResult(null)
+            return
+        }
+        scope.launch {
+            val described = try {
+                reverseGeocode(lat, lng)
+            } catch (e: Exception) {
+                Log.w(TAG, "Reverse geocode failed: ${e.message}")
+                null
+            }
+            onResult(described)
+        }
+    }
+
+    /**
+     * Picks the most descriptive nearby address and shortens it for speech.
+     *
+     * Result order matters: Google frequently returns a PLUS CODE first — a grid reference
+     * like "9928+P4" that is meaningless spoken aloud — so street addresses and premises are
+     * preferred explicitly rather than taking result zero.
+     */
+    private fun reverseGeocode(lat: Double, lng: Double): String? {
+        val url = "$GEOCODE_URL?latlng=$lat,$lng&key=$mapsKey"
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 8000
+            connection.readTimeout = 10000
+            if (connection.responseCode != 200) return null
+            val root = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+            if (root.optString("status") != "OK") {
+                Log.w(TAG, "Reverse geocoding status ${root.optString("status")}")
+                return null
+            }
+            val results = root.optJSONArray("results") ?: return null
+
+            var best: String? = null
+            var bestRank = Int.MAX_VALUE
+            for (i in 0 until results.length()) {
+                val entry = results.optJSONObject(i) ?: continue
+                val address = entry.optString("formatted_address").takeIf { it.isNotBlank() }
+                    ?: continue
+                val types = entry.optJSONArray("types")
+                val typeList = buildList {
+                    if (types != null) for (t in 0 until types.length()) add(types.optString(t))
+                }
+                val rank = when {
+                    "plus_code" in typeList -> 90            // a grid reference; last resort
+                    "premise" in typeList -> 0               // a named building: ideal
+                    "street_address" in typeList -> 1
+                    "route" in typeList -> 2
+                    "neighborhood" in typeList -> 3
+                    "sublocality" in typeList -> 4
+                    "locality" in typeList -> 5
+                    else -> 50
+                }
+                if (rank < bestRank) {
+                    bestRank = rank
+                    best = address
+                }
+            }
+            return SpokenAddress.forSpeech(best)
         } finally {
             connection.disconnect()
         }
@@ -197,10 +278,20 @@ class PlaceSearchProvider {
             if (results.length() == 0) return null
             val first = results.getJSONObject(0)
             val loc = first.optJSONObject("geometry")?.optJSONObject("location") ?: return null
+            val lat = loc.optDouble("lat")
+            val lng = loc.optDouble("lng")
+            // A NaN destination is worse than no destination: setNavigationGoal accepts it,
+            // the user is told "going to X", and then every guidance tick dies inside a
+            // caught distanceBetween — so they walk off with an app that has silently
+            // stopped navigating and no way to tell.
+            if (lat.isNaN() || lng.isNaN()) {
+                Log.w(TAG, "Geocoding returned no usable coordinates for \"$query\"")
+                return null
+            }
             return Place(
                 name = first.optString("formatted_address").takeIf { it.isNotBlank() } ?: query,
-                lat = loc.optDouble("lat"),
-                lng = loc.optDouble("lng")
+                lat = lat,
+                lng = lng
             )
         } finally {
             connection.disconnect()

@@ -82,19 +82,39 @@ class AnnouncerPolicy(
         val hazardsAllowed = obstacleAlertsEnabled || simulationDemo
 
         // 1 ── Emergency: about to make contact with something in the path.
+        //
+        // ── A stricter bar while a route is running ──
+        //
+        // This tier speaks at SAFETY, which cuts a turn instruction off mid-word. That is
+        // right for something genuinely about to be walked into, and wrong for the ordinary
+        // near-misses of walking down a real corridor — doorframes, furniture edges, a
+        // person stepping past — which cross the idle thresholds constantly. Guidance was
+        // being interrupted by things the user was already safely navigating around.
+        //
+        // So while navigating the bar rises: less time to contact, and closer. The tier
+        // still fires, still interrupts, and still wins over everything — it just stops
+        // treating "briefly within 0.9 m" as an emergency when the app is mid-instruction.
+        val ttcBar = if (navigating) TTC_URGENT_NAVIGATING_S else TTC_URGENT_S
+        val nearBar = if (navigating) IMMEDIATE_DISTANCE_NAVIGATING_M else IMMEDIATE_DISTANCE_M
         val threat = hazards
             .filter { it.inPath || simulationDemo }
             .filter { !isSuppressedPerson(it, namedFaceFresh) }
             .filter {
-                it.timeToContactS < TTC_URGENT_S ||
-                    (moving && it.distanceM < IMMEDIATE_DISTANCE_M) ||
+                it.timeToContactS < ttcBar ||
+                    (moving && it.distanceM < nearBar) ||
                     (simulationDemo && it.distanceM < SIM_ALERT_DISTANCE_M)
             }
             // Saying it again changes nothing unless it got materially closer.
             .filter { simulationDemo || isNewInformation(it) }
             .minByOrNull { it.distanceM }
+        // Gated by the EMERGENCY floor, not the ambient one. Sharing the 8-second floor
+        // meant a calm "chair two meters ahead" muzzled a genuine imminent collision for
+        // the next eight seconds — the tier documented above as "always spoken" was the
+        // one most easily suppressed, and by the least important thing the app says. The
+        // in-path, time-to-contact and isNewInformation filters already prevent chatter
+        // here; this floor only stops the same instant being re-reported.
         if (hazardsAllowed && threat != null &&
-            now - lastHazardSpeechAt > HAZARD_SPEECH_FLOOR_MS
+            now - lastEmergencyAt > EMERGENCY_SPEECH_FLOOR_MS
         ) {
             noteMentioned(threat, now)
             lastEmergencyAt = now
@@ -116,7 +136,26 @@ class AnnouncerPolicy(
             .filter { it.inPath && it.distanceM < AMBIENT_RANGE_M }
             .filterNot { isSuppressedPerson(it, namedFaceFresh) }
             .sortedBy { it.distanceM }
-        if (hazardsAllowed && present.isNotEmpty() && moving &&
+        // ── Why "moving" is required on a route, but not off one ──
+        //
+        // While NAVIGATING, movement is the signal that presence matters: guidance owns
+        // the voice, and something beside a stationary user is not about to be walked
+        // into. Standing still there should stay quiet.
+        //
+        // OFF a route there is no such signal, and requiring one got the intent backwards.
+        // Someone not navigating who holds the camera on an object is ASKING what it is —
+        // pointing is the request, the same request "what is in front of me" makes out
+        // loud — and the app answered by saying nothing, while the on-screen chip it
+        // cannot be seen by named the thing perfectly well. Identification is the whole
+        // point of the vision lane when no route is running, so it no longer waits for a
+        // step that is never coming.
+        //
+        // This does not make it chatty: inPath still restricts it to the middle of the
+        // frame (so the object must be deliberately pointed at), and isNewInformation
+        // below still names each thing once until it is materially closer or has been out
+        // of view — a room full of furniture is named once, not narrated.
+        val presenceGateOpen = if (navigating) moving else true
+        if (hazardsAllowed && present.isNotEmpty() && presenceGateOpen &&
             now - lastEmergencyAt > POST_EMERGENCY_QUIET_MS
         ) {
             if (navigating) {
@@ -251,9 +290,24 @@ class AnnouncerPolicy(
         /** Contact this close (seconds) is an emergency regardless of anything else. */
         private const val TTC_URGENT_S = 2.5f
 
+        /**
+         * Time-to-contact bar while a route is running. Lower than [TTC_URGENT_S] because
+         * firing here cuts a turn instruction off mid-word, and guidance the user is
+         * actively following is worth more than a warning about something they are already
+         * walking around.
+         */
+        private const val TTC_URGENT_NAVIGATING_S = 1.6f
+
         /** Walking with something this close in the path is urgent even if the
          * closing-speed estimate hasn't converged yet. */
         private const val IMMEDIATE_DISTANCE_M = 0.9f
+
+        /**
+         * Contact distance while navigating. A corridor walked normally puts things inside
+         * 0.9 m all the time — doorframes, furniture edges, someone passing — so at the
+         * idle bar this tier interrupted guidance almost continuously indoors.
+         */
+        private const val IMMEDIATE_DISTANCE_NAVIGATING_M = 0.6f
 
         /** Simulator obstacles have no motion history; alert on plain distance. */
         private const val SIM_ALERT_DISTANCE_M = 1.6f
@@ -264,9 +318,30 @@ class AnnouncerPolicy(
         /**
          * Hard floor between any two spoken obstacle alerts, whatever their labels. The
          * old per-label cooldown let distinct labels interleave — couch, chair, TV, couch
-         * again — into a near-continuous stream, so the floor is now global.
+         * again — into a near-continuous stream, so the floor is global rather than
+         * per-object.
+         *
+         * 8 seconds was the original value and was too heavy a hammer for that job: this
+         * floor gates ANY new hazard, not repeats of one already spoken — the anti-nag
+         * behaviour for a genuinely stationary object is [isNewInformation]'s job, not
+         * this floor's. So pointing at object A and, moments later, a genuinely different
+         * object B, made B wait out whatever remained of A's 8-second window before being
+         * announced — reported as "pointed the camera at a suitcase, moved on, and it
+         * only announced after I'd already put it down". Lowered to roughly one spoken
+         * sentence's length: still enough to stop true machine-gun interleaving, no
+         * longer long enough to make a single new object feel unresponsive.
          */
-        private const val HAZARD_SPEECH_FLOOR_MS = 8_000L
+        private const val HAZARD_SPEECH_FLOOR_MS = 2_500L
+
+        /**
+         * Floor between two EMERGENCY alerts. Much shorter than the ambient floor, because
+         * this tier only fires for something in the walking path that is about to be walked
+         * into, and holding that back to keep the app quiet is the wrong trade — the whole
+         * reason it interrupts is that the alternative is a collision. Long enough that a
+         * single hazard cannot machine-gun; short enough that a second, different one
+         * appearing right after is still announced in time to matter.
+         */
+        private const val EMERGENCY_SPEECH_FLOOR_MS = 3_000L
 
         /**
          * How much closer an already-announced object must get before it is worth
@@ -274,8 +349,22 @@ class AnnouncerPolicy(
          */
         private const val REANNOUNCE_CLOSER_M = 1.0f
 
-        /** Out of view at least this long ⇒ mentioning it again is genuinely useful. */
-        private const val REAPPEAR_GAP_MS = 45_000L
+        /**
+         * Out of view at least this long ⇒ mentioning it again is genuinely useful.
+         *
+         * Was 45 s, on the reasoning that "a detector dropping the couch for two frames"
+         * must not re-authorize speech. But WorldModel already guarantees that: a label
+         * only leaves its tracking list after STALE_MS (2.5 s) without a detection, so a
+         * brief dropout never reaches this gap at all — the object stays continuously
+         * "seen" and this timer never starts. By the time this value is consulted, the
+         * thing has genuinely been out of view for seconds.
+         *
+         * So 45 s was guarding against a case that could not happen, while creating a real
+         * one: look away from an object and back a few seconds later and it stays silent,
+         * because [isNewInformation] only re-authorizes on distance. Reported as "first
+         * time it speaks, then it never speaks of the suitcase again".
+         */
+        private const val REAPPEAR_GAP_MS = 15_000L
 
         /** Drop bookkeeping for anything not seen in a while, so the maps stay small. */
         private const val FORGET_MS = 10 * 60_000L

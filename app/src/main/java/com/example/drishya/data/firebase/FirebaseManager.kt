@@ -231,7 +231,10 @@ class FirebaseManager(private val context: Context) {
         }
 
         try {
-            val auth = firebaseAuth ?: return
+            // Every exit from here MUST answer the caller. A bare `return` left the sign-in
+            // screen's spinner running forever with nothing spoken and no error shown —
+            // and the person using this app cannot see that it has stalled.
+            val auth = firebaseAuth ?: return onResult(false, "Authentication service is unavailable.")
             auth.signInWithEmailAndPassword(email, password)
                 .addOnCompleteListener { task ->
                     if (task.isSuccessful) {
@@ -269,7 +272,7 @@ class FirebaseManager(private val context: Context) {
         }
 
         try {
-            val auth = firebaseAuth ?: return
+            val auth = firebaseAuth ?: return onResult(false, "Authentication service is unavailable.")
             auth.createUserWithEmailAndPassword(email, password)
                 .addOnCompleteListener { task ->
                     if (task.isSuccessful) {
@@ -301,7 +304,7 @@ class FirebaseManager(private val context: Context) {
         }
 
         try {
-            val auth = firebaseAuth ?: return
+            val auth = firebaseAuth ?: return onResult(false, "Authentication service is unavailable.")
             auth.sendPasswordResetEmail(email)
                 .addOnCompleteListener { task ->
                     if (task.isSuccessful) {
@@ -682,7 +685,7 @@ class FirebaseManager(private val context: Context) {
 
     private fun signInWithCredentialObject(credential: AuthCredential, onResult: (Boolean, String) -> Unit) {
         try {
-            val auth = firebaseAuth ?: return
+            val auth = firebaseAuth ?: return onResult(false, "Authentication service is unavailable.")
             auth.signInWithCredential(credential)
                 .addOnCompleteListener { task ->
                     if (task.isSuccessful) {
@@ -768,7 +771,7 @@ class FirebaseManager(private val context: Context) {
         }
 
         try {
-            val db = firestoreDb ?: return
+            val db = firestoreDb ?: return onResult(false, "Cloud database is unavailable.")
             var syncCount = 0
             var successCount = 0
 
@@ -882,7 +885,7 @@ class FirebaseManager(private val context: Context) {
         }
 
         try {
-            val db = firestoreDb ?: return
+            val db = firestoreDb ?: return onResult(false, "Cloud database is unavailable.")
             val profileData = mapOf(
                 "name" to name,
                 "phone" to normalizedPhone,

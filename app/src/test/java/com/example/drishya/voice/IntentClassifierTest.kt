@@ -1,0 +1,505 @@
+package com.example.drishya.voice
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * These call the REAL classifier.
+ *
+ * The tests this replaces kept their own copies of the regexes, because classification lived
+ * inside an Android class that needed a Context. Copies drift, and a suite that only tests
+ * its own mirrors passes just as happily while production is broken — which is exactly what
+ * happened: four patterns in the shipped code were written with "\b" instead of "\\b", which
+ * in a Kotlin string is the BACKSPACE character, so they required a control character to be
+ * spoken and could never match. The mirrors had them written correctly, so the tests were
+ * green the entire time those commands were dead.
+ */
+class IntentClassifierTest {
+
+    private fun classify(text: String) = IntentClassifier.classify(text)
+
+    // ── The four commands that were dead in production ──
+
+    @Test
+    fun `next option is recognised`() {
+        // The app tells users "Say, next option, for a different one" — a phrase that could
+        // not work, because its pattern demanded a literal backspace character.
+        for (phrase in listOf(
+            "next option", "next one", "another place", "not that one",
+            "different one", "somewhere else"
+        )) {
+            assertEquals(phrase, "NEXT_OPTION", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `indoor and outdoor mode overrides are recognised`() {
+        assertEquals("MODE_OUTDOOR", classify("I'm outside"))
+        assertEquals("MODE_OUTDOOR", classify("outdoor mode"))
+        assertEquals("MODE_INDOOR", classify("I am inside"))
+        assertEquals("MODE_INDOOR", classify("indoor mode"))
+        assertEquals("MODE_AUTO", classify("automatic mode"))
+    }
+
+    // ── Map recording: the destructive/safe pair ──
+
+    @Test
+    fun `stop mapping saves, it does not throw the walk away`() {
+        assertEquals("FINISH_MAPPING", classify("stop mapping"))
+        assertEquals("FINISH_MAPPING", classify("stop the recording"))
+        assertEquals("FINISH_MAPPING", classify("stop the map"))
+    }
+
+    @Test
+    fun `only explicitly destructive words discard`() {
+        for (phrase in listOf(
+            "discard the map", "cancel the recording", "abort mapping",
+            "delete the map", "forget the recording"
+        )) {
+            assertEquals("$phrase should discard", "CANCEL_MAPPING", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `every done-with-it phrasing commits the map`() {
+        for (phrase in listOf(
+            "finish mapping", "end the recording", "save the map",
+            "complete mapping", "done with the map",
+            // Inflected and possessive forms. Each of these used to miss the pattern and
+            // fall through to the recording's name-anything fallback, so the phrase was
+            // recorded as a ROOM instead of saving — reported from the field as "it says
+            // back at bedroom, loop closed" when the user meant to finish.
+            "i finished mapping", "finished mapping", "save my map",
+            "save this map", "save mappings", "stop my recording"
+        )) {
+            assertEquals("$phrase should save", "FINISH_MAPPING", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `any tense of a finish or discard verb still works`() {
+        // Spelling out whole words meant every unlisted inflection fell through to
+        // "didn't catch that" while the recording stayed open. The noun says the phrase is
+        // about the map; the verb only has to start with the right stem.
+        for (phrase in listOf(
+            "saved mapping", "saving mapping", "finishing mapping", "stopped mapping",
+            "ending the recording", "completing the map", "mapping done", "map saved"
+        )) {
+            assertEquals("$phrase should save", "FINISH_MAPPING", classify(phrase))
+        }
+        for (phrase in listOf(
+            "discarded mapping", "deleting mapping", "throw away the mapping"
+        )) {
+            assertEquals("$phrase should discard", "CANCEL_MAPPING", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `the stem fallback does not fire on ordinary speech`() {
+        // Stems match the START of a word, so "friend" is not "end" and "send" is not
+        // "end" — a substring test here would have turned normal talk into map commands.
+        assertEquals("UNKNOWN", classify("my friend is here"))
+        assertEquals("UNKNOWN", classify("send the map later"))
+        // And starting a recording must not be read as finishing one.
+        assertEquals("START_MAPPING", classify("start mapping"))
+        assertEquals("START_MAPPING", classify("start recording"))
+        assertEquals("MAPPING_STATUS", classify("am i mapping"))
+    }
+
+    @Test
+    fun `naming a room is never mistaken for saving the map`() {
+        // The determiner may only sit immediately before the map noun, so a genuine mark
+        // that happens to start with "save" still marks.
+        for (phrase in listOf(
+            "save this as the bedroom", "mark bedroom", "this is the kitchen",
+            "call this the garden"
+        )) {
+            assertNotEquals("$phrase must not finish", "FINISH_MAPPING", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `a garbled recording command is not written into the map as a room`() {
+        // "mapping"/"recording" never name a room, so an unresolved phrase carrying one is
+        // a misheard command. Marking it would add a junk room AND — standing where the
+        // user just marked — answer "back at bedroom, loop closed" on a still-open walk.
+        val token = IntentClassifier.classifyInState(
+            "mapping please",
+            ConversationState.MAPPING
+        )
+        assertEquals("MAPPING_COMMAND_UNCLEAR", token)
+
+        // Marking takes the keyword; the bare name does not reach the map.
+        assertTrue(
+            IntentClassifier.classifyInState("mark bedroom", ConversationState.MAPPING)
+                .startsWith(IntentClassifier.MARK_PLACE_PREFIX)
+        )
+        assertFalse(
+            IntentClassifier.classifyInState("bedroom", ConversationState.MAPPING)
+                .startsWith(IntentClassifier.MARK_PLACE_PREFIX)
+        )
+    }
+
+    @Test
+    fun `starting is never confused with stopping`() {
+        assertEquals("START_MAPPING", classify("start mapping"))
+        assertEquals("START_MAPPING", classify("begin the map"))
+        assertEquals("START_MAPPING", classify("map this building"))
+    }
+
+    @Test
+    fun `asking about state does not change it`() {
+        assertEquals("MAPPING_STATUS", classify("am I recording"))
+        assertEquals("MAPPING_STATUS", classify("am I mapping"))
+        assertEquals("MAPPING_STATUS", classify("how many places"))
+        assertEquals("MAPPING_STATUS", classify("what have I marked"))
+    }
+
+    @Test
+    fun `undo is recognised after an accidental discard`() {
+        assertEquals("UNDO_CANCEL_MAPPING", classify("undo"))
+        assertEquals("UNDO_CANCEL_MAPPING", classify("restore the recording"))
+        assertEquals("UNDO_CANCEL_MAPPING", classify("bring it back"))
+    }
+
+    @Test
+    fun `marking carries the place name with its casing`() {
+        assertEquals("${IntentClassifier.MARK_PLACE_PREFIX}Kitchen", classify("mark the Kitchen"))
+        assertEquals("${IntentClassifier.MARK_PLACE_PREFIX}Main Hall", classify("this is the Main Hall"))
+    }
+
+    // ── Destinations ──
+
+    @Test
+    fun `navigation phrasing yields the place name`() {
+        assertEquals("${IntentClassifier.PLACE_QUERY_PREFIX}pharmacy", classify("take me to the pharmacy"))
+        assertEquals(
+            "${IntentClassifier.PLACE_QUERY_PREFIX}Connaught Place",
+            classify("navigate to Connaught Place")
+        )
+        assertEquals(
+            "${IntentClassifier.PLACE_QUERY_PREFIX}railway station",
+            classify("go to the railway station")
+        )
+    }
+
+    @Test
+    fun `all the ways of asking to go somewhere reach the same intent`() {
+        // Recognition is unreliable enough without the user also having to guess the verb.
+        for (phrase in listOf(
+            "take me to Apollo Pharmacy",
+            "navigate to Apollo Pharmacy",
+            "directions to Apollo Pharmacy",
+            "walk to Apollo Pharmacy",
+            "guide me to Apollo Pharmacy"
+        )) {
+            assertEquals(
+                phrase,
+                "${IntentClassifier.PLACE_QUERY_PREFIX}Apollo Pharmacy",
+                classify(phrase)
+            )
+        }
+    }
+
+    @Test
+    fun `original capitalization is preserved for better place matching`() {
+        val result = classify("navigate to Connaught Place")
+            .removePrefix(IntentClassifier.PLACE_QUERY_PREFIX)
+        assertEquals("Connaught Place", result)
+        assertTrue("search works far better on mixed case", result.any { it.isLowerCase() })
+    }
+
+    @Test
+    fun `trailing punctuation is stripped`() {
+        assertEquals("${IntentClassifier.PLACE_QUERY_PREFIX}pharmacy", classify("take me to the pharmacy."))
+        assertEquals("${IntentClassifier.PLACE_QUERY_PREFIX}hospital", classify("walk to the hospital?"))
+    }
+
+    @Test
+    fun `wanting to travel without naming a place asks rather than fails`() {
+        // The old pipeline answered "I did not understand" to these, which was untrue and
+        // was the most confusing thing it did: the user HAD been understood.
+        for (phrase in listOf("navigate", "take me somewhere", "give me directions", "take me to")) {
+            assertEquals(phrase, IntentClassifier.NAVIGATE_NO_TARGET, classify(phrase))
+        }
+    }
+
+    @Test
+    fun `ordinary unintelligible speech is still unknown`() {
+        assertEquals(IntentClassifier.UNKNOWN, classify("mumble mumble"))
+        assertEquals(IntentClassifier.UNKNOWN, classify("cafe one hundred"))
+    }
+
+    // ── List selection ──
+
+    @Test
+    fun `a numbered choice is understood`() {
+        assertEquals("${IntentClassifier.PICK_RESULT_PREFIX}2", classify("number two"))
+        assertEquals("${IntentClassifier.PICK_RESULT_PREFIX}2", classify("number 2"))
+        assertEquals("${IntentClassifier.PICK_RESULT_PREFIX}3", classify("option three"))
+        assertEquals("${IntentClassifier.PICK_RESULT_PREFIX}1", classify("the first one"))
+        assertEquals("${IntentClassifier.PICK_RESULT_PREFIX}2", classify("the second one"))
+    }
+
+    @Test
+    fun `a bare number is NOT treated as a selection`() {
+        // Silently picking the wrong destination is worse than asking again.
+        assertFalse(classify("two").startsWith(IntentClassifier.PICK_RESULT_PREFIX))
+        assertFalse(classify("take me to platform 2").startsWith(IntentClassifier.PICK_RESULT_PREFIX))
+        assertFalse(classify("take me to sector 17 market").startsWith(IntentClassifier.PICK_RESULT_PREFIX))
+    }
+
+    // ── Control ──
+
+    @Test
+    fun `every way of saying stop means stop`() {
+        for (phrase in listOf("stop", "cancel", "halt", "never mind", "shut up", "forget it")) {
+            assertEquals(phrase, "STOP", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `stop going somewhere cancels rather than re-navigating`() {
+        assertEquals("STOP", classify("stop going to the washroom"))
+    }
+
+    @Test
+    fun `every way of asking for a repeat is recognised`() {
+        for (phrase in listOf("repeat", "say that again", "what did you say", "pardon")) {
+            assertEquals(phrase, "REPEAT", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `silencing objects does not silence the microphone or the route`() {
+        assertEquals("MUTE_OBJECTS", classify("stop object detection"))
+        assertEquals("MUTE_OBJECTS", classify("no more obstacle alerts"))
+        assertEquals("PAUSE_LISTENING", classify("stop listening"))
+        assertNotEquals("STOP", classify("stop object detection"))
+        assertNotEquals("STOP", classify("stop listening"))
+    }
+
+    @Test
+    fun `map and route questions are recognised`() {
+        assertEquals("NEXT_TURN", classify("what's next"))
+        assertEquals("NEXT_TURN", classify("next turn"))
+        assertEquals("FACING", classify("which way am I facing"))
+        assertEquals("NEARBY", classify("what's nearby"))
+        // "How far" is about the ROUTE; "where am I" is about the user's own position.
+        // They were the same token, and the shared answer said "no navigation is active"
+        // to someone asking where they were — which is not an answer to that question.
+        assertEquals("HOW_FAR", classify("how far"))
+        assertEquals("HOW_FAR", classify("how much further"))
+        assertEquals("WHERE_AM_I", classify("where am I"))
+        assertEquals("WHERE_AM_I", classify("what's my location"))
+        assertEquals("WHERE_AM_I", classify("where are we"))
+        assertEquals("MAP_RECENTER", classify("recentre map"))
+        assertEquals("MAP_RECENTER", classify("recenter the map"))
+        assertEquals("MAP_ZOOM_IN", classify("zoom in"))
+    }
+
+    @Test
+    fun `reading text is not mistaken for object detection`() {
+        for (phrase in listOf("read text", "read this", "what does this say", "read the sign")) {
+            assertEquals(phrase, "READ_TEXT", classify(phrase))
+        }
+        assertEquals("WHAT_IS_IN_FRONT", classify("what is in front of me"))
+    }
+
+    @Test
+    fun `rooms are matched before the broad exit words`() {
+        // "route to washroom" used to match EXIT, because "route" contains "out".
+        assertEquals("WASHROOM", classify("route to washroom"))
+        assertEquals("WASHROOM", classify("take me to the toilet"))
+        assertEquals("STAIRS", classify("where are the stairs"))
+        assertEquals("EXIT", classify("take me to the exit"))
+    }
+
+    @Test
+    fun `recognizer near-misses are absorbed by fuzzy matching`() {
+        assertEquals("WASHROOM", classify("bassroom"))
+        assertEquals("GARDEN", classify("gordon"))
+    }
+
+
+    @Test
+    fun `a destination request is not mistaken for a map question`() {
+        // "take me to the market" must stay a journey, not become a camera command.
+        assertEquals(
+            "${IntentClassifier.PLACE_QUERY_PREFIX}market",
+            classify("take me to the market")
+        )
+    }
+
+
+    // ── "Start recording" walked the user to a staircase ──
+
+    @Test
+    fun `every way of asking to record a map starts a recording`() {
+        // "RECORDING" was missing from the pattern's object group, so "start recording"
+        // matched nothing, fell through the whole table, and was fuzzy-matched to STAIRS.
+        for (phrase in listOf(
+            "start mapping", "start recording", "start the recording",
+            "begin recording", "record the map", "start a map", "create a map"
+        )) {
+            assertEquals(phrase, "START_MAPPING", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `a command word is never reinterpreted as a place to walk to`() {
+        // "START" sits exactly 2 edits from "STAIRS", which was the fuzzy matcher's entire
+        // tolerance. A blind user saying "start" was guided toward a staircase — a fall
+        // hazard, not merely a wrong answer.
+        assertNotEquals("STAIRS", classify("start"))
+        assertNotEquals("STAIRS", classify("starts"))
+        assertNotEquals("STAIRS", classify("start recording"))
+    }
+
+    @Test
+    fun `a misheard start still reaches mapping when the noun is unambiguous`() {
+        // The recogniser really does return "stairs mapping" for "start mapping". Nobody
+        // asks to navigate to a room called that.
+        assertEquals("START_MAPPING", classify("stairs mapping"))
+        assertEquals("START_MAPPING", classify("stars mapping"))
+        assertEquals("START_MAPPING", classify("stairs recording"))
+    }
+
+    @Test
+    fun `the rescue can never turn a destructive command into a start`() {
+        // Ordering guard: finish and discard are matched BEFORE the mishear rescue, so a
+        // garbled "discard mapping" can never be rescued into starting a fresh recording
+        // over the top of the one it was about to destroy.
+        assertEquals("FINISH_MAPPING", classify("stop mapping"))
+        assertEquals("CANCEL_MAPPING", classify("discard mapping"))
+        assertEquals("CANCEL_MAPPING", classify("abort recording"))
+    }
+
+    @Test
+    fun `real room names still resolve`() {
+        assertEquals("STAIRS", classify("stairs"))
+        assertEquals("STAIRS", classify("take me to the stairs"))
+        // And the genuine near-misses the fuzzy pass exists for keep working.
+        assertEquals("GARDEN", classify("gordon"))
+        assertEquals("WASHROOM", classify("bassroom"))
+    }
+
+    // ── Wake word ──
+
+    @Test
+    fun `the wake word survives the recognizer mangling it`() {
+        for (heard in listOf("hey drishya", "hey drisha", "ok drishyaa", "hey rishya")) {
+            assertTrue(heard, IntentClassifier.containsWakeWord(heard))
+        }
+    }
+
+    @Test
+    fun `nearby names do not false-wake the app`() {
+        // Every false wake answers "Yes?" out of nowhere, which was field-reported. These
+        // are named explicitly, which is what buys the wider tolerance below.
+        for (heard in listOf("Krishna", "Trishna", "did you see Disha", "rice and dal",
+                             "Trisha called", "Nisha is here")) {
+            assertFalse(heard, IntentClassifier.containsWakeWord(heard))
+        }
+    }
+
+    @Test
+    fun `two-character mishears of the name still wake it`() {
+        // A MISSED wake makes the app look broken; a false one costs a syllable. The
+        // recogniser mangles this name constantly, so the tolerance leans toward hearing it.
+        for (heard in listOf("hey drushya", "hey darshya", "ok dhrishya", "hey drishyam")) {
+            assertTrue(heard, IntentClassifier.containsWakeWord(heard))
+        }
+    }
+
+    @Test
+    fun `the command after the wake word is what gets classified`() {
+        assertEquals(
+            "${IntentClassifier.PLACE_QUERY_PREFIX}Apollo Pharmacy",
+            IntentClassifier.resolveToken("hey Drishya take me to Apollo Pharmacy", requireWakeWord = true)
+        )
+    }
+
+    @Test
+    fun `the wake word alone asks what the user wants`() {
+        assertEquals(
+            "WAKE_WORD_ONLY",
+            IntentClassifier.resolveToken("hey Drishya", requireWakeWord = true)
+        )
+        assertEquals(
+            "WAKE_WORD_ONLY",
+            IntentClassifier.resolveToken("hey Drishya please", requireWakeWord = true)
+        )
+    }
+
+    @Test
+    fun `speech not addressed to Drishya is ignored`() {
+        assertEquals(
+            "NO_WAKE_WORD",
+            IntentClassifier.resolveToken("take me to the pharmacy", requireWakeWord = true)
+        )
+    }
+
+    @Test
+    fun `mapping commands skip the wake word while recording`() {
+        // During a recording the user is walking their home naming rooms; demanding
+        // "Hey Drishya" at every doorway doubled the time to mark a place.
+        assertEquals(
+            "FINISH_MAPPING",
+            IntentClassifier.resolveToken("stop mapping", requireWakeWord = true, mappingMode = true)
+        )
+        // But a route command still needs addressing, so overheard talk can't cancel a walk.
+        assertEquals(
+            "NO_WAKE_WORD",
+            IntentClassifier.resolveToken("stop", requireWakeWord = true, mappingMode = true)
+        )
+    }
+
+    @Test
+    fun `a greeting plus a mangled name is answered rather than ignored`() {
+        // Each of these failed the strict gate and produced NO_WAKE_WORD — the app heard
+        // the user call it and said nothing back, which reads as "it stopped working".
+        for (phrase in listOf(
+            "hey drishyaa", "hey dhrishya", "hello drishiya",
+            "ok drishyam", "hey brishya"
+        )) {
+            assertNotEquals(
+                "$phrase should be answered",
+                "NO_WAKE_WORD",
+                IntentClassifier.resolveToken(phrase, requireWakeWord = true)
+            )
+        }
+    }
+
+    @Test
+    fun `a greeting to somebody else is still ignored`() {
+        // The looser tier is what buys the extra tolerance, so it must not answer at names
+        // that merely rhyme. A false "Yes?" mid-conversation is its own kind of broken.
+        // NOTE: "drishti" is deliberately absent. It carries the literal substring "DRISH",
+        // so containsWakeWord accepts it before the exclusion list is ever consulted — the
+        // list only governs words that do NOT contain the name's stable middle. Waking on
+        // it is the safe direction here, so this documents the behaviour rather than
+        // fighting it.
+        for (phrase in listOf(
+            "hey krishna", "hey priya", "hi disha", "hey trisha",
+            "hello nisha", "hey divya", "hey marsha"
+        )) {
+            assertEquals(
+                "$phrase must not wake",
+                "NO_WAKE_WORD",
+                IntentClassifier.resolveToken(phrase, requireWakeWord = true)
+            )
+        }
+    }
+
+    @Test
+    fun `a bare mangled name without a greeting keeps the strict tolerance`() {
+        // No greeting means no evidence the phone was being addressed, so the wide
+        // tolerance must not apply — otherwise nearby talk wakes it constantly.
+        assertFalse(IntentClassifier.looksLikeWakeAttempt("brishya"))
+        assertTrue(IntentClassifier.looksLikeWakeAttempt("hey brishya"))
+    }
+}

@@ -162,11 +162,18 @@ class OutdoorRouteProvider {
                     val start = step.optJSONObject("startLocation")
                         ?.optJSONObject("latLng") ?: continue
                     val maneuver = nav.optString("maneuver")
+                    // optDouble gives NaN for a missing field, and a maneuver at NaN is
+                    // one distanceBetween away from throwing — which the caller swallows
+                    // by returning, so EVERY later turn on the route goes unannounced.
+                    // A step nobody can be guided to is better dropped than carried.
+                    val stepLat = start.optDouble("latitude")
+                    val stepLng = start.optDouble("longitude")
+                    if (stepLat.isNaN() || stepLng.isNaN()) continue
                     result.add(
                         OutdoorStep(
                             instruction = instruction,
-                            lat = start.optDouble("latitude"),
-                            lng = start.optDouble("longitude"),
+                            lat = stepLat,
+                            lng = stepLng,
                             distanceM = step.optDouble("distanceMeters", 0.0).toFloat(),
                             // Google marks the final maneuver as a DESTINATION variant;
                             // the caller owns arrival announcements via its own radius check.

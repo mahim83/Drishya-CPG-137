@@ -66,7 +66,8 @@ class JourneyCoordinator {
     fun requestOutdoorDestination(
         destination: Destination,
         environment: EnvironmentDetector.Environment,
-        exitToken: String?
+        exitToken: String?,
+        hasUsableFix: Boolean = false
     ): Action {
         pendingDestination = destination
 
@@ -75,7 +76,27 @@ class JourneyCoordinator {
             return Action.StartOutdoor(destination, "Heading to ${destination.name}.")
         }
 
-        // Indoors, or not sure yet. Either way the user is not on a street, so starting
+        // ── Not knowing where you are is not evidence that you are indoors ──
+        //
+        // This branch used to catch UNKNOWN as well as INDOOR, and it silently broke every
+        // outdoor journey. The detector only commits to OUTDOOR after several fixes better
+        // than its accuracy bar; a phone standing in a town among buildings sits above that
+        // bar routinely. So the environment stayed UNKNOWN, this returned "I'll take you to
+        // the exit first", and the street leg waited for a transition that never arrived.
+        //
+        // Observed on the field device: asked for a hostel 378 m away, it announced the
+        // distance, routed to the demo map's LOBBY, said "step outside and I'll start
+        // guiding you" — and then did nothing at all, forever.
+        //
+        // If a GPS fix exists at all, the phone can see satellites, which is far better
+        // evidence of being outdoors than an undecided detector is of being indoors. Route
+        // the street leg and let the detector correct us later if it turns out we are inside.
+        if (environment == EnvironmentDetector.Environment.UNKNOWN && hasUsableFix) {
+            leg = Leg.OUTDOOR
+            return Action.StartOutdoor(destination, "Heading to ${destination.name}.")
+        }
+
+        // Genuinely indoors (or no fix at all): the user is not on a street, and starting
         // street guidance now would read them turns for a pavement they cannot reach.
         if (exitToken != null) {
             leg = Leg.INDOOR_TO_EXIT
@@ -89,6 +110,28 @@ class JourneyCoordinator {
         return Action.Say(
             "${destination.name} is outside. Head out of the building and I'll guide you from there."
         )
+    }
+
+    /**
+     * A last-resort start for a street leg that has been waiting too long.
+     *
+     * The handoff is meant to be driven by the environment detector, which is the right
+     * design when it decides. When it does not — GPS hovering in the undecided band, which
+     * is common in a built-up area — the user is left holding a destination the app
+     * acknowledged and then never acted on. Silence is the worst possible answer for someone
+     * who cannot look at the screen to see what went wrong.
+     *
+     * So: if a fix is available and the user has either moved a meaningful distance or waited
+     * long enough, start guiding. Being wrong here costs a "you've gone indoors, guidance is
+     * paused" a few seconds later. Being silent costs the whole journey.
+     */
+    fun considerStalledHandoff(hasUsableFix: Boolean, waitedMs: Long): Action {
+        if (!isAwaitingOutdoorHandoff || !hasUsableFix) return Action.None
+        if (waitedMs < STALLED_HANDOFF_MS) return Action.None
+        val destination = pendingDestination ?: return Action.None
+
+        leg = Leg.OUTDOOR
+        return Action.StartOutdoor(destination, "Heading to ${destination.name}.")
     }
 
     /** The user asked for a room on the indoor map. Cancels any waiting street leg. */
@@ -155,5 +198,12 @@ class JourneyCoordinator {
          * other direction.
          */
         val EXIT_TOKENS = listOf("EXIT", "ENTRANCE", "MAIN GATE", "GATE", "LOBBY", "DOOR")
+
+        /**
+         * How long a street leg may sit waiting for the environment to declare itself before
+         * it starts anyway. Long enough to genuinely walk out of a building, short enough
+         * that a user who was outdoors all along is not left standing there.
+         */
+        const val STALLED_HANDOFF_MS = 25_000L
     }
 }

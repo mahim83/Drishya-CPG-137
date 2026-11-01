@@ -38,6 +38,27 @@ class IndoorMap(json: String) {
 
     companion object {
         /**
+         * Words for the same room, used by [resolve] only after an exact miss.
+         *
+         * Each group holds every form a node id or alias might take: the underscored ids
+         * that recording produces, and the spaced forms that appear as aliases. Grouping is
+         * deliberately conservative — rooms people genuinely use interchangeably, nothing
+         * that could route somebody to the wrong place.
+         */
+        private val SYNONYMS: List<Set<String>> = listOf(
+            setOf("SLEEPING_ROOM", "SLEEPING ROOM", "SLEEPING", "BEDROOM", "BED_ROOM", "BED ROOM"),
+            setOf("WASHROOM", "WASH_ROOM", "WASH ROOM", "TOILET", "BATHROOM", "BATH_ROOM", "RESTROOM", "WC"),
+            setOf(
+                "DRAWING_ROOM", "DRAWING ROOM", "DRAWING", "LIVING_ROOM", "LIVING ROOM",
+                "SITTING_ROOM", "SITTING ROOM", "LOUNGE"
+            ),
+            setOf("STAIRS", "STAIR", "STAIRCASE", "STEPS"),
+            setOf("GARDEN", "LAWN", "YARD", "BACKYARD"),
+            // Recording names its starting node ENTRANCE; the bundled map calls it LOBBY.
+            setOf("LOBBY", "ENTRANCE", "ENTRY", "FOYER", "RECEPTION")
+        )
+
+        /**
          * A user-installed map (from the AI floor-plan ingestion flow, see MapStore)
          * takes priority over the bundled asset. If the installed file is missing OR
          * fails validation — corrupt write, stale schema — navigation silently falls
@@ -132,6 +153,28 @@ class IndoorMap(json: String) {
     /** Resolves a raw voice token (e.g. "WASHROOM") to its canonical node, checking id then aliases. */
     fun resolve(rawToken: String): IndoorNode? {
         val token = rawToken.uppercase().trim()
+        lookUp(token)?.let { return it }
+
+        // ── Same room, different word ──
+        //
+        // The voice vocabulary normalises a handful of rooms onto the names the BUNDLED
+        // demo map happens to use: say "bedroom" and it arrives here as SLEEPING_ROOM.
+        // That is fine for the demo map, which carries BEDROOM as an alias — and useless
+        // for a map the user recorded themselves, where the node they named out loud is
+        // simply BEDROOM. Their own room, on their own active map, could not be reached by
+        // the word they had named it with.
+        //
+        // So a miss falls back through the synonym group and tries the other spellings.
+        // Recorded ids use underscores and spoken aliases keep their spaces, so both forms
+        // are listed.
+        SYNONYMS.firstOrNull { token in it }?.forEach { alt ->
+            if (alt != token) lookUp(alt)?.let { return it }
+        }
+        return null
+    }
+
+    /** Exact id, then alias. */
+    private fun lookUp(token: String): IndoorNode? {
         nodes[token]?.let { return it }
         return nodes.values.firstOrNull { it.aliases.contains(token) }
     }

@@ -28,6 +28,8 @@ class MainActivity : ComponentActivity() {
     // instance only ever speaks permission-denial messages. Doing that work in onCreate put
     // it directly on the cold-start path, delaying the first frame for something most
     // launches never use.
+    private val PREF_ASKED_BATTERY_EXEMPTION = "asked_battery_exemption"
+
     private val speakerManagerDelegate = lazy { SpeakerManager(this) }
     private val speakerManager by speakerManagerDelegate
     // VisionManager here powers the live camera preview + telemetry in MainScreen
@@ -187,6 +189,53 @@ class MainActivity : ComponentActivity() {
             startForegroundService(serviceIntent)
         } else {
             startService(serviceIntent)
+        }
+        requestBatteryExemptionIfNeeded()
+    }
+
+    /**
+     * Asks to be exempt from battery optimisation, once.
+     *
+     * Not a nicety. The field OnePlus was logging
+     * `OplusHansManager: freeze uid: … com.example.drishya … scene: LcdOn` — ColorOS had
+     * frozen the process while the screen was on and the app was in the background. A frozen
+     * process receives no camera frames, runs no speech recognition and makes no network
+     * calls, so reading text, the wake word and outdoor navigation all stopped together with
+     * no error logged anywhere. It looks exactly like the app being broken.
+     *
+     * A foreground service is not enough on ColorOS, MIUI or One UI; the exemption is. And
+     * for an app meant to guide someone with the phone in their pocket, being frozen is not
+     * a degraded state — it is total failure.
+     *
+     * Asked at most once: a dialog the user has already declined must not reappear on every
+     * launch, least of all for someone navigating it with a screen reader.
+     */
+    private fun requestBatteryExemptionIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M) return
+
+        val power = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+        if (power.isIgnoringBatteryOptimizations(packageName)) return
+
+        val prefs = getSharedPreferences("drishya_setup", MODE_PRIVATE)
+        if (prefs.getBoolean(PREF_ASKED_BATTERY_EXEMPTION, false)) return
+        prefs.edit().putBoolean(PREF_ASKED_BATTERY_EXEMPTION, true).apply()
+
+        try {
+            startActivity(
+                android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:$packageName")
+                )
+            )
+            // Spoken as well as shown: the person this is for cannot read the dialog.
+            speakerManager.speak(
+                "Please allow Drishya to run in the background, so I keep working when the " +
+                    "screen is off.",
+                com.example.drishya.speech.SpeechClass.INSTRUCTION
+            )
+        } catch (e: Exception) {
+            // Some builds hide this screen entirely; the app still works, just less reliably.
+            android.util.Log.w("MainActivity", "Battery exemption screen unavailable: ${e.message}")
         }
     }
 

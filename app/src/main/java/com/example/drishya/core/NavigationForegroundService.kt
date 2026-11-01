@@ -38,6 +38,11 @@ import com.example.drishya.speech.SpeechClass
 import com.example.drishya.speech.VoiceIntentManager
 import com.example.drishya.vision.VisionManager
 import com.example.drishya.data.firebase.FirebaseManager
+import com.example.drishya.voice.ConversationContext
+import com.example.drishya.voice.ConversationState
+import com.example.drishya.voice.IntentClassifier
+import com.example.drishya.voice.SpeechPriority
+import com.example.drishya.voice.VoiceLog
 
 class NavigationForegroundService : LifecycleService() {
 
@@ -88,6 +93,16 @@ class NavigationForegroundService : LifecycleService() {
     /** How long "read this" waits for a camera frame before answering without one. */
     private val FRAME_WAIT_MS = 2500L
 
+    /**
+     * Hard ceiling on one microphone session. Sits above VoiceIntentManager's own 12-second
+     * watchdog, so it only fires when that watchdog itself could not help — the case that
+     * used to leave hands-free listening suspended forever with no error anywhere.
+     */
+    private val CAPTURE_TIMEOUT_MS = 15_000L
+
+    /** How long to wait for an on-demand CameraX bind to produce a capture hook. */
+    private val CAMERA_BIND_WAIT_MS = 2000L
+
     /** Persisted in "drishya_audio": whether spoken obstacle alerts are switched on. */
     private val PREF_OBSTACLE_ALERTS = "obstacle_alerts_enabled"
 
@@ -97,6 +112,84 @@ class NavigationForegroundService : LifecycleService() {
 
     /** How long "the second one" still refers to the list just read out. */
     private val OFFER_VALID_MS = 90_000L
+
+    // ── The conversation ────────────────────────────────────────────────────────────
+    //
+    // One state machine for the whole voice pipeline. Before this the only conversational
+    // memory was a boolean saying whether the next mic session should skip the wake word, so
+    // every utterance was read against the same flat keyword table no matter what had just
+    // been said — which is why "navigate" was answered with "I did not understand" and why a
+    // bare place name spoken after a question went nowhere.
+
+    private val conversation = ConversationContext()
+
+    /**
+     * When a street leg started waiting for the user to be declared outdoors, or 0.
+     * Drives the stalled-handoff rescue in [onLocationFix].
+     */
+    @Volatile
+    private var awaitingHandoffSinceMs = 0L
+
+    /**
+     * True when we have a location good enough to route from. Deliberately generous: the
+     * question is "can we start guiding" and not "is this a survey-grade fix".
+     */
+    private fun hasUsableFix(): Boolean =
+        DrishyaState.currentLatitude != 0.0 || DrishyaState.currentLongitude != 0.0
+
+    /** True between asking Cloud Vision to read and its answer arriving. */
+    @Volatile
+    private var readTextInFlight = false
+
+    /** Below this, Vision is guessing, and the reply says so rather than sounding certain. */
+    private val LOW_OCR_CONFIDENCE = 0.6f
+
+    /** How long a read may take before the user is told it is still working. */
+    private val SLOW_READ_NOTICE_MS = 2_500L
+
+    /**
+     * The longest the microphone will be held shut waiting for the app to stop talking.
+     * A bound, not a target — a stuck speaking flag must never leave the app permanently
+     * deaf, which for a user with no screen is indistinguishable from it being dead.
+     */
+    private val TTS_WAIT_CAP_MS = 6_000
+
+    /**
+     * How long OBJECT/AMBIENT commentary may keep the microphone closed before it is cut.
+     *
+     * Raised from 900 ms after that truncated real announcements mid-word. An aggregated
+     * line like "Several objects ahead. Chair one meter ahead." runs past two seconds, so
+     * the old window guaranteed it was chopped. This is sized to let the sentences this
+     * tier actually produces FINISH, and only bite on something unusually long — the deaf
+     * window is still well under the 6 s a full-length utterance could hold before.
+     */
+    private val COMMENTARY_WAIT_CAP_MS = 2_500
+
+    /**
+     * The single path for everything the app says in reply to the user.
+     *
+     * Every spoken response goes through here so it lands in the queue with a priority and
+     * gets recorded as the last thing said — which is what makes "repeat" able to give back
+     * the exact sentence rather than regenerating a different answer.
+     */
+    private fun answer(
+        text: String,
+        priority: SpeechPriority = SpeechPriority.DIRECT_ANSWER,
+        onDone: (() -> Unit)? = null
+    ) {
+        if (text.isBlank()) return
+        conversation.rememberSpoken(text)
+        speakerManager.speak(text, priority, onDone = onDone)
+    }
+
+    /** Moves the conversation, keeping the recogniser and the logs in step with it. */
+    private fun goTo(state: ConversationState) {
+        if (conversation.state == state) return
+        VoiceLog.record(VoiceLog.Stage.STATE, "${conversation.state} -> $state")
+        conversation.transition(state)
+        voiceIntentManager.conversationState = state
+        VoiceLog.currentState = state
+    }
 
     // onStartCommand runs on every startService() call (the Activity re-sends it on each
     // onResume as a self-heal); the sensor/camera/location pipelines must start only once.
@@ -131,7 +224,7 @@ class NavigationForegroundService : LifecycleService() {
 
         stepDetector = StepDetector(this, navigationEngine.getIndoorRouter()).apply {
             onStepDetected = { heading ->
-                DrishyaState.incrementStepCount()
+                DrishyaState.incrementStepCount(stepDetector.strideLengthM)
                 worldModel.noteStep() // walking-vs-standing signal for the announcer
                 // While recording a map, strides are what MEASURE it — feed them first so
                 // a mark landing on this step uses the up-to-date position.
@@ -196,10 +289,8 @@ class NavigationForegroundService : LifecycleService() {
             startJourneyTo(name, lat, lng)
         }
         DrishyaState.onStopNavigation = {
-            journey.cancel()
-            DrishyaState.setNavigationGoal("NONE")
-            DrishyaState.clearOutdoorRoute()
-            speakerManager.speak("Navigation stopped.", SpeechClass.INSTRUCTION)
+            tearDownNavigation()
+            answer("Navigation stopped.")
         }
 
         // Reaching an indoor goal while a street destination waits is the moment to tell
@@ -223,25 +314,59 @@ class NavigationForegroundService : LifecycleService() {
         lifecycleScope.launch {
             while (isActive) {
                 delay(5000L)
-                navigationEngine.processPeriodicUpdate()
+                // ── Hands-free listening must never stay dead ──
+                //
+                // Belt and braces behind the loop's own exception guard: if the listening
+                // coroutine has ended for ANY reason — an escaped throw, a cancelled scope,
+                // a platform kill — bring it back. Silence with no way to recover is the one
+                // failure a user who cannot see the screen cannot diagnose or work around.
+                if (listeningLoopJob?.isActive != true) {
+                    VoiceLog.record(VoiceLog.Stage.FAILURE, "listening loop was dead; restarting")
+                    Log.w("NavService", "Listening loop had stopped — restarting it")
+                    startContinuousListening()
+                }
+                try {
+                    navigationEngine.processPeriodicUpdate()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e("NavService", "Periodic update failed: ${e.message}", e)
+                }
             }
         }
 
-        // Announcer tick: once a second, ask the policy for the ONE thing worth saying
-        // (usually nothing) and execute it. This loop is the only path from detections
-        // to proactive speech.
+        // Announcer tick: ask the policy for the ONE thing worth saying (usually nothing)
+        // and execute it. This loop is the only path from detections to proactive speech,
+        // which makes its own delay a hazard's LAST leg of latency on top of everything
+        // the vision pipeline already spent finding it — a fresh, urgent, in-path
+        // detection could sit in the world model for up to a second before this loop
+        // even looked at it. Reported in the field as obstacle alerts "announcing very
+        // late". tick() itself does no camera work or inference, only filters already-
+        // computed state, so polling it far more often costs nothing meaningful; every
+        // anti-chatter rule inside it (the emergency/ambient speech floors) is driven by
+        // wall-clock timestamps, not by how often this loop asks — so a shorter delay can
+        // only make it notice sooner that a floor has cleared, never speak more often
+        // than those floors already allow.
         lifecycleScope.launch {
             while (isActive) {
-                delay(1000L)
+                delay(200L)
                 // Recording a map is a focused, two-minute task done by someone who can
                 // see — obstacle and face commentary during it is pure interference with
                 // the mark confirmations, which are the only speech that matters here.
                 if (mapRecorder.isRecording) continue
-                val decision = announcerPolicy.tick(
-                    navigating = DrishyaState.isNavigating,
-                    simulationDemo = DrishyaState.isSimulationMode
-                ) ?: continue
-                executeAnnouncement(decision)
+                // Same reasoning as the listening loop: one bad tick must not end every
+                // future announcement for the rest of the session.
+                try {
+                    val decision = announcerPolicy.tick(
+                        navigating = DrishyaState.isNavigating,
+                        simulationDemo = DrishyaState.isSimulationMode
+                    ) ?: continue
+                    executeAnnouncement(decision)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e("NavService", "Announcer tick failed: ${e.message}", e)
+                }
             }
         }
 
@@ -347,14 +472,6 @@ class NavigationForegroundService : LifecycleService() {
                     delay(500L)
                     continue
                 }
-                // Don't open the mic while the app is still speaking, or it captures the
-                // tail of its own voice. Wait it out (bounded, so a stuck flag can't hang).
-                var waitedForTts = 0
-                while (isActive && DrishyaState.isTtsSpeaking && waitedForTts < 6000) {
-                    delay(150L)
-                    waitedForTts += 150
-                }
-
                 // Two kinds of session:
                 //  • COMMAND session (commandModeRequested): the user just said "Hey Drishya",
                 //    or physically triggered (tap/headset). We beep and accept the command
@@ -364,6 +481,69 @@ class NavigationForegroundService : LifecycleService() {
                 //    to "Drishya" is ignored.
                 val commandSession = commandModeRequested
                 commandModeRequested = false
+
+                // ── Why the mic waits for the app to finish talking ──
+                //
+                // It would be better if the user could just interrupt by speaking, and an
+                // attempt at that was tried and removed, because on this hardware it cannot
+                // work:
+                //
+                //  • Beep suppression MUTES the stream guidance plays on. A session opening
+                //    mid-sentence either silences the announcement or, if it declines to
+                //    mute, restores the constant beeping that was reported from the field.
+                //  • The service cancels the open passive session the moment speech starts
+                //    (to hand the audio path back), so a session left running is torn down
+                //    within milliseconds anyway.
+                //  • A command session accepts BARE commands, so it would hear "Navigation
+                //    stopped" and act on the word "stopped". During a recording it would
+                //    hear "say undo if that was a mistake" and undo the recording.
+                //
+                // So barge-in is the headset button, the volume long-press and the screen
+                // tap — all of which cut the speech off instantly (see startVoiceCapture).
+                // The cap below is a safety valve, not a target: a stuck speaking flag must
+                // never leave the app permanently deaf.
+                // ── Commentary does not get to keep the ear ──
+                //
+                // Every spoken word is a window in which "Hey Drishya" goes unheard, so
+                // what the app is SAYING decides how long that window may be. Route
+                // guidance, a direct answer or a hazard is worth missing a wake word for;
+                // "chair two metres ahead" is not — and it was holding the mic shut for
+                // its whole sentence exactly like a turn instruction.
+                //
+                // Low-priority speech therefore gets a short grace to finish, and is then
+                // cut so the ear reopens. stopSpeaking() is the mechanism already written
+                // for this ("barge-in used right before the microphone opens") — it drops
+                // the commentary queued behind it but leaves SAFETY messages intact, so
+                // nothing that matters is lost to make room.
+                var waitedForTts = 0
+                while (isActive && DrishyaState.isTtsSpeaking && waitedForTts < TTS_WAIT_CAP_MS) {
+                    // ── A NAME is never cut, and nothing is cut early ──
+                    //
+                    // The first version of this cut everything at or below OBJECT after
+                    // 900 ms. PERSON sits BELOW object in rank, so it was caught too — and
+                    // "Rahul is coming toward you" takes about 1.8 s, so what the user
+                    // actually heard was "Rahul is com—". A half-spoken name is worse than
+                    // no name: it is the one announcement where the whole value is in the
+                    // word being complete, and the user cannot ask the screen who it was.
+                    //
+                    // So faces are excluded outright, and the window for what remains is
+                    // long enough for the sentences this tier really produces. Cutting is
+                    // now the exception for an unusually long piece of commentary, not the
+                    // normal path.
+                    val speaking = speakerManager.speakingPriority
+                    val isCommentary = speaking == SpeechPriority.OBJECT ||
+                        speaking == SpeechPriority.AMBIENT
+                    if (isCommentary && waitedForTts >= COMMENTARY_WAIT_CAP_MS) {
+                        VoiceLog.record(
+                            VoiceLog.Stage.INTERRUPT,
+                            "cut $speaking speech to reopen the mic"
+                        )
+                        speakerManager.stopSpeaking()
+                        break
+                    }
+                    delay(150L)
+                    waitedForTts += 150
+                }
                 if (commandSession) {
                     earconPlayer.listening()
                     // Only NOW gate app speech: the user is about to speak a command and we
@@ -371,22 +551,52 @@ class NavigationForegroundService : LifecycleService() {
                     DrishyaState.setVoiceCaptureActive(true)
                 }
 
-                val token = try {
-                    captureOnce(
-                        suppressBeep = !commandSession,
-                        requireWakeWord = !commandSession
-                    )
-                } finally {
-                    if (commandSession) DrishyaState.setVoiceCaptureActive(false)
+                // ── Nothing in here may be allowed to end the loop ──
+                //
+                // handleLoopToken reaches into command handling, which touches Firebase,
+                // place search, the map recorder, vision and TTS. A single exception
+                // anywhere in that surface used to propagate out of `while (isActive)`,
+                // complete the coroutine, and leave the app PERMANENTLY DEAF — no wake
+                // word, no recovery, until the user found a physical button. For an app
+                // whose whole promise is "just say Hey Drishya", that is total failure,
+                // and it is exactly the "randomly stops responding" that was reported.
+                val recovered = try {
+                    val token = try {
+                        captureOnce(
+                            suppressBeep = !commandSession,
+                            requireWakeWord = !commandSession
+                        )
+                    } finally {
+                        if (commandSession) DrishyaState.setVoiceCaptureActive(false)
+                    }
+                    handleLoopToken(token, commandSession)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled // a real shutdown; let it through
+                } catch (e: Throwable) {
+                    Log.e("NavService", "Voice loop iteration failed: ${e.message}", e)
+                    VoiceLog.record(VoiceLog.Stage.FAILURE, "loop iteration threw: ${e.message}")
+                    false
                 }
-                val recovered = handleLoopToken(token, commandSession)
                 consecutiveErrors = if (recovered) 0 else consecutiveErrors + 1
 
                 // Back off after a run of hard failures (recognizer wedged, no network)
                 // so we don't spin the mic — but never give up; recover on the next tick.
+                //
+                // ── Why this pause is short now ──
+                //
+                // It used to be four seconds, and those were four seconds with the mic
+                // SHUT: a "Hey Drishya" spoken into that window was not misheard, it was
+                // never heard at all, and the app answered nothing. Three failed sessions
+                // take only a moment, so the window opened easily and closed the ear
+                // exactly when a user, having got no answer, naturally tries again.
+                //
+                // The pause exists to stop a hot loop against a wedged recogniser, and
+                // rebuilding the recogniser is what actually fixes that — so do that and
+                // get back to listening rather than sitting deaf and hoping.
                 if (consecutiveErrors >= 3) {
                     Log.w("NavService", "Voice loop backing off after $consecutiveErrors errors")
-                    delay(4000L)
+                    voiceIntentManager.resetRecognizer()
+                    delay(1200L)
                     consecutiveErrors = 0
                 } else {
                     // Brief gap keeps the recognizer from throwing ERROR_RECOGNIZER_BUSY on
@@ -398,14 +608,30 @@ class NavigationForegroundService : LifecycleService() {
         }
     }
 
-    /** Opens the recognizer once and suspends until it returns a single classified token. */
-    private suspend fun captureOnce(suppressBeep: Boolean, requireWakeWord: Boolean): String =
-        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-            voiceIntentManager.startListening(suppressBeep, requireWakeWord) { token ->
-                if (cont.isActive) cont.resume(token)
+    /**
+     * Opens the recognizer once and suspends until it returns a single classified token.
+     *
+     * Bounded by a timeout as a last resort. VoiceIntentManager has its own 12-second
+     * watchdog, but that only helps if its callback still exists — and a session whose
+     * callback was consumed by another path would leave this suspended FOREVER, which
+     * silently ends hands-free listening with no error and no way back. The loop must
+     * always get an answer, even a useless one.
+     */
+    private suspend fun captureOnce(suppressBeep: Boolean, requireWakeWord: Boolean): String {
+        val result = kotlinx.coroutines.withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
+            kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                voiceIntentManager.startListening(suppressBeep, requireWakeWord) { token ->
+                    if (cont.isActive) cont.resume(token)
+                }
+                cont.invokeOnCancellation { voiceIntentManager.stopListening() }
             }
-            cont.invokeOnCancellation { voiceIntentManager.stopListening() }
         }
+        if (result == null) {
+            VoiceLog.record(VoiceLog.Stage.FAILURE, "capture timed out; recovering the mic")
+            voiceIntentManager.stopListening()
+        }
+        return result ?: "SPEECH_ERROR"
+    }
 
     /**
      * Handles one token from the continuous loop. Returns true when the session was
@@ -419,40 +645,86 @@ class NavigationForegroundService : LifecycleService() {
      */
     private fun handleLoopToken(token: String, commandSession: Boolean): Boolean {
         return when (token) {
-            "SPEECH_ERROR" -> false
-            // silence / re-arm / manual restart / not addressed to us: loop again, no chatter
-            "NO_INPUT", "SUPERSEDED", "CANCELLED", "NO_WAKE_WORD" -> true
-            "WAKE_WORD_ONLY" -> {
-                // "Hey Drishya" with no clear command yet — acknowledge and open a command
-                // session next so the user can say their destination without repeating the name.
-                commandModeRequested = true
-                speakerManager.speak("Yes?", SpeechClass.INSTRUCTION)
+            "SPEECH_ERROR" -> {
+                // Never expose the technical failure — "SpeechRecognizer exception" tells
+                // the user nothing they can act on. And only say anything at all if they
+                // were expecting an answer, or a failed passive re-arm would talk at them
+                // out of nowhere every few seconds.
+                if (commandSession) {
+                    goTo(ConversationState.ERROR_RECOVERY)
+                    commandModeRequested = true
+                    answer("I couldn't hear that. Please try again.")
+                }
+                false
+            }
+
+            // Re-arm / manual restart / not addressed to us: loop again, no chatter.
+            "SUPERSEDED", "CANCELLED", "NO_WAKE_WORD" -> true
+
+            "NO_INPUT" -> {
+                handleSilence()
                 true
             }
+
+            "WAKE_WORD_ONLY" -> {
+                // "Hey Drishya" with no clear command yet — acknowledge and open a command
+                // session next so the user says their destination without repeating the name.
+                commandModeRequested = true
+                goTo(ConversationState.LISTENING)
+                answer("Yes?")
+                true
+            }
+
             "UNKNOWN" -> {
-                // Command expected but not understood: short reprompt + auto-reopen the
-                // mic so the user just says it again — no button, no long lecture. After
-                // a failed retry, give the full guidance once instead of looping forever.
+                // Command expected but not understood: short reprompt and auto-reopen the
+                // mic so the user just says it again. After one failed retry, give the full
+                // guidance once instead of looping forever.
                 if (commandSession) {
                     if (unknownRetryCount == 0) {
                         unknownRetryCount = 1
                         commandModeRequested = true
-                        speakerManager.speak("Please repeat. I did not understand.", SpeechClass.INSTRUCTION)
+                        goTo(ConversationState.LISTENING)
+                        answer("Sorry, say that again.")
                     } else {
                         unknownRetryCount = 0
-                        speakerManager.speak(
-                            "Sorry, I still did not understand. Say a destination like washroom, or say stop, repeat, or where am I.",
-                            SpeechClass.INSTRUCTION
+                        goTo(ConversationState.IDLE)
+                        answer(
+                            "I still didn't catch that. You can say a place to go to, " +
+                                "say read text, or say where am I."
                         )
                     }
                 }
                 true
             }
+
             else -> {
                 unknownRetryCount = 0
+                conversation.clearUnanswered()
+                goTo(ConversationState.PROCESSING_COMMAND)
                 handleVoiceCommand(token)
                 true
             }
+        }
+    }
+
+    /**
+     * Nothing was heard. Silence is only worth remarking on when a question is outstanding —
+     * otherwise this fires on every passive re-arm, which is most of the time.
+     *
+     * Ask, reprompt once, then hand back to the wake word. Holding the microphone open past
+     * that is not patience, it is an invitation to misread the next thing the user says to
+     * somebody else as a destination.
+     */
+    private fun handleSilence() {
+        if (!conversation.isAwaitingAnswer()) return
+
+        conversation.noteUnanswered()
+        if (conversation.shouldGiveUpAsking()) {
+            goTo(ConversationState.IDLE)
+            answer("I still didn't hear a destination. Say, Hey Drishya, when you're ready.")
+        } else {
+            commandModeRequested = true
+            answer("I didn't hear a destination. You can say the name of a place.")
         }
     }
 
@@ -480,13 +752,30 @@ class NavigationForegroundService : LifecycleService() {
         }
         if (decision.text.isNotBlank()) {
             when {
+                // A hazard is the one thing entitled to cut off a turn instruction.
                 decision.urgent ->
-                    speakerManager.speak(decision.text, SpeechClass.EMERGENCY)
+                    speakerManager.speakHighPriority(decision.text)
+
+                // People: worth mentioning, never worth interrupting for, and stale within
+                // seconds because the person has walked on.
                 decision.deferrable ->
-                    // Wait-for-quiet lane: never interrupts guidance, expires if stale.
-                    speakerManager.speakWhenQuiet(decision.text, SpeechClass.CHATTER, decision.ttlMs)
+                    speakerManager.queueSpeech(
+                        decision.text,
+                        SpeechPriority.PERSON,
+                        decision.ttlMs,
+                        dedupeKey = decision.text
+                    )
+
+                // Ordinary object commentary. This used to be sent at the same rank as a
+                // direct answer to the user, so unrequested chatter about a chair could cut
+                // off the reply to a question they had actually asked. It now sits below
+                // both navigation and the user's own commands, and dedupes against itself.
                 else ->
-                    speakerManager.speak(decision.text, SpeechClass.INSTRUCTION)
+                    speakerManager.speak(
+                        decision.text,
+                        SpeechPriority.OBJECT,
+                        dedupeKey = decision.text
+                    )
             }
         }
         decision.log?.let { (type, description) ->
@@ -508,12 +797,12 @@ class NavigationForegroundService : LifecycleService() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            speakerManager.speak("Microphone permission is needed. Please open the Drishya app and allow the microphone.")
+            answer("Microphone permission is needed. Please open the Drishya app and allow the microphone.")
             return
         }
         if (DrishyaState.isListeningPaused) {
             DrishyaState.setListeningPaused(false)
-            speakerManager.speak("Listening again.", SpeechClass.INSTRUCTION)
+            answer("Listening again.")
         }
         commandModeRequested = true
         // Cut the app off mid-sentence. Pressing the button means "listen to me now", and
@@ -534,8 +823,73 @@ class NavigationForegroundService : LifecycleService() {
      * the live camera cache for READ_TEXT/WHAT_IS_IN_FRONT and the real router map for
      * destinations — so it works identically whether the screen is on, off, or locked.
      */
-    private fun handleVoiceCommand(classifiedToken: String) {
+    private fun dispatchVoiceCommand(classifiedToken: String) {
         firebaseManager.addLog(type = "VOICE_COMMAND", description = "Speech classified token: $classifiedToken")
+
+        // ── Global control, before anything else ──
+        // "Stop" has to work from every state and outrank whatever is being said, including
+        // a half-finished turn instruction. Cancelling the queue as well as the sentence in
+        // flight is the point: a user who has just cancelled must not then be read the three
+        // announcements that were waiting behind it.
+        if (classifiedToken == "STOP") {
+            speakerManager.cancelSpeech()
+            VoiceLog.record(VoiceLog.Stage.INTERRUPT, "user said stop")
+            val wasNavigating = DrishyaState.isNavigating
+            // Full teardown, not just the goal. Clearing the goal alone left the JOURNEY
+            // armed: a street destination asked for from indoors sits in INDOOR_TO_EXIT
+            // holding its pending destination, so the next time the user stepped outside —
+            // for any reason at all — the environment handoff announced "You're outside.
+            // Now heading to <place>" and started guiding them to somewhere they had
+            // explicitly cancelled. It also left the route drawn on the map screen.
+            tearDownNavigation()
+            conversation.rememberDestination(null)
+            goTo(ConversationState.IDLE)
+            answer(if (wasNavigating) "Navigation stopped." else "Okay.")
+            return
+        }
+
+        // "Repeat" replays the last thing SAID, verbatim, rather than regenerating an answer
+        // that may well differ from the one the user missed.
+        if (classifiedToken == "REPEAT") {
+            if (!speakerManager.repeatLastSpeech()) {
+                answer("I haven't said anything yet.")
+            }
+            return
+        }
+
+        // Asked to navigate without saying where. Answering "I did not understand" to this
+        // was the most confusing thing the old pipeline did, because the user HAD been
+        // understood — they just hadn't finished.
+        if (classifiedToken == IntentClassifier.NAVIGATE_NO_TARGET) {
+            askForDestination()
+            return
+        }
+
+        // "Where am I" needs a network round trip, so it answers for itself.
+        if (classifiedToken == "WHERE_AM_I") {
+            handleWhereAmI()
+            return
+        }
+
+        // ── Never start a journey in the middle of recording one ──
+        //
+        // A route started mid-recording walks the user away from the building they are
+        // surveying and leaves the map half-built, and the recording is ten minutes of
+        // someone's effort. So a room name spoken during a recording is refused, never
+        // obeyed.
+        //
+        // ── Refused with a pip, not a sentence ──
+        //
+        // This fires on any room word picked up during the walk, wake-word or not — mostly
+        // ordinary conversation. Spelling out how to mark and how to finish every time
+        // meant the app lectured the user through their own survey with instructions it
+        // had already given them when the recording started. The pip says "heard you,
+        // did nothing" in 60ms, the same trade already made for obstacle blips.
+        if (mapRecorder.isRecording && IntentClassifier.isDestination(classifiedToken)) {
+            VoiceLog.record(VoiceLog.Stage.ACTION, "refused navigation during recording: $classifiedToken")
+            earconPlayer.soft()
+            return
+        }
 
         // A real-world place the indoor map doesn't know ("take me to the pharmacy").
         // Handled before the token table because it carries a payload rather than being a
@@ -613,13 +967,7 @@ class NavigationForegroundService : LifecycleService() {
                 } else "No obstacles detected ahead"
             }
             "WHO_IS_THERE" -> visionManager.describePeopleAhead()
-            "STOP" -> {
-                if (DrishyaState.isNavigating) {
-                    DrishyaState.setNavigationGoal("NONE")
-                    "Navigation stopped."
-                } else "Nothing to stop."
-            }
-            "WHERE_AM_I" -> {
+            "HOW_FAR" -> {
                 val instruction = DrishyaState.currentInstruction
                 val goal = DrishyaState.activeGoal.lowercase().replace('_', ' ')
                 when {
@@ -639,10 +987,6 @@ class NavigationForegroundService : LifecycleService() {
                     instruction.isNotBlank() -> "Heading to $goal. $instruction"
                     else -> "Heading to $goal."
                 }
-            }
-            "REPEAT" -> {
-                val instruction = DrishyaState.currentInstruction
-                if (instruction.isNotBlank()) instruction else "Nothing to repeat yet."
             }
             "PAUSE_LISTENING" -> {
                 DrishyaState.setListeningPaused(true)
@@ -743,6 +1087,13 @@ class NavigationForegroundService : LifecycleService() {
                     "No recording is running. Say, start mapping, to begin one."
                 }
             }
+            // Heard a recording word ("mapping", "recording") in a phrase we could not
+            // resolve. It still has to say something — silence here reads as the app
+            // ignoring a command — but not the full menu: the user is mid-walk and already
+            // knows the two commands, so repeating them is noise, not help.
+            "MAPPING_COMMAND_UNCLEAR" ->
+                if (mapRecorder.isRecording) "Didn't catch that." else "Not recording."
+
             "NO_INPUT" -> "I didn't hear anything. Try again after the beep."
             "SPEECH_ERROR" -> "Speech recognition failed. Please try again."
             else -> {
@@ -767,8 +1118,138 @@ class NavigationForegroundService : LifecycleService() {
         }
 
         if (response.isNotBlank()) {
-            speakerManager.speak(response, SpeechClass.INSTRUCTION)
+            answer(response)
         }
+
+    }
+
+    /**
+     * Settle back into a resting state so the next thing heard is read in the right light.
+     *
+     * Anything that opened its own conversation (a destination question, a list of options)
+     * has already set its own state and is left alone — that is what the guard is for.
+     *
+     * ── Why this runs in a `finally` ──
+     *
+     * It used to sit at the BOTTOM of the dispatch body, which a dozen early returns never
+     * reached. Device logs showed the conversation parked in PROCESSING_COMMAND across
+     * session after session, and PROCESSING_COMMAND does not accept follow-ups — so after
+     * any command that returned early, an answer spoken without the wake word was ignored.
+     */
+    private fun settleAfterCommand() {
+        if (conversation.state == ConversationState.PROCESSING_COMMAND) {
+            goTo(
+                when {
+                    mapRecorder.isRecording -> ConversationState.MAPPING
+                    DrishyaState.isListeningPaused -> ConversationState.SLEEPING
+                    DrishyaState.isNavigating -> ConversationState.NAVIGATING
+                    else -> ConversationState.IDLE
+                }
+            )
+        }
+    }
+
+    /** Runs one command and guarantees the conversation state settles afterwards. */
+    private fun handleVoiceCommand(classifiedToken: String) {
+        try {
+            dispatchVoiceCommand(classifiedToken)
+        } finally {
+            settleAfterCommand()
+        }
+    }
+
+    /**
+     * Asks where the user wants to go and opens the ear for the answer.
+     *
+     * The state is what makes the answer land: in [ConversationState.WAITING_FOR_DESTINATION]
+     * a bare "Apollo Pharmacy" is read as a destination rather than falling through the
+     * keyword table as unrecognised speech, and no wake word is needed because the user is
+     * answering a question that was just put to them.
+     */
+    /**
+     * Answers "where am I" with the place the user is actually standing.
+     *
+     * This used to say "No navigation is active" — which is not an answer to the question,
+     * and is worst precisely when the question matters. Someone asks where they are because
+     * they are lost, and the phone knew the answer to within a few metres the whole time.
+     *
+     * While a route is running the answer carries BOTH halves: where you are, and what that
+     * means for the journey. "You're on Nabha Road. 400 metres to go to Apollo Pharmacy" is
+     * the sentence that actually orients somebody mid-walk — the address alone leaves them
+     * wondering if they are still on track, and the distance alone tells them nothing about
+     * where they are standing.
+     */
+    private fun handleWhereAmI() {
+        val progress = routeProgressPhrase()
+
+        if (!hasUsableFix()) {
+            // Indoors there may be no fix at all, but the indoor router still knows the
+            // position along the route — which is more useful than an apology.
+            answer(
+                if (progress != null) "I don't have a satellite fix. $progress"
+                else "I don't know where you are yet. I'm still waiting for a location."
+            )
+            return
+        }
+
+        if (!placeSearchProvider.isAvailable) {
+            answer(progress ?: "I can't look up addresses right now.")
+            return
+        }
+
+        placeSearchProvider.describeLocation(
+            DrishyaState.currentLatitude,
+            DrishyaState.currentLongitude
+        ) { address ->
+            VoiceLog.record(
+                VoiceLog.Stage.API,
+                "reverse geocode -> ${address ?: "no address"} (sats=${DrishyaState.satellitesInFix})"
+            )
+            // ONE complete sentence, assembled before a word of it is spoken.
+            val reply = buildString {
+                if (address != null) append("You're near $address.") else append("I couldn't work out the address.")
+
+                // ── Say when we are guessing ──
+                //
+                // With no satellite lock the position comes from WiFi and cell towers, which
+                // resolves to wherever the access point was registered — it can sit a street
+                // away while still reporting a small accuracy figure. Someone who cannot see
+                // the map has no way to notice that, and acting on a confidently-stated wrong
+                // location is how a person ends up crossing the wrong road.
+                if (!DrishyaState.hasSatelliteFix) {
+                    append(" I don't have a satellite lock, so this could be off by a fair way. ")
+                    append("Step outside for a clearer fix.")
+                }
+                if (progress != null) append(" $progress")
+            }
+            answer(reply)
+        }
+    }
+
+    /**
+     * What the current route means from here, or null when nothing is running.
+     * Shared by "where am I" and "how far" so the two can never disagree.
+     */
+    private fun routeProgressPhrase(): String? {
+        if (!DrishyaState.isNavigating) return null
+        val goal = conversation.activeDestination
+            ?: DrishyaState.activeGoal.lowercase().replace('_', ' ')
+
+        val remaining = DrishyaState.routeRemainingM
+        if (remaining > 0f) {
+            val eta = if (DrishyaState.routeEtaSeconds > 0) {
+                ", about ${(DrishyaState.routeEtaSeconds / 60f).roundToInt()} minutes"
+            } else ""
+            return "${spokenDistance(remaining)}$eta to go to $goal."
+        }
+        val instruction = DrishyaState.currentInstruction
+        return if (instruction.isNotBlank()) "On the way to $goal. $instruction." else "On the way to $goal."
+    }
+
+    private fun askForDestination(prompt: String = "Where would you like to go?") {
+        goTo(ConversationState.WAITING_FOR_DESTINATION)
+        commandModeRequested = true
+        answer(prompt)
     }
 
     // ── Map recording by walking ────────────────────────────────────────────────────
@@ -786,7 +1267,28 @@ class NavigationForegroundService : LifecycleService() {
         val accuracy = if (location.hasAccuracy()) location.accuracy
         else com.example.drishya.navigation.EnvironmentDetector.NO_FIX_ACCURACY_M
 
-        environmentDetector.noteFix(accuracy)?.let { applyEnvironment(it, announce = true) }
+        // Satellites, not accuracy, are what actually distinguish sky from roof — see
+        // EnvironmentDetector.noteFix.
+        val satellites = locationProvider.satellitesInFix
+        DrishyaState.updateSatellites(satellites)
+        environmentDetector.noteFix(accuracy, satellites)
+            ?.let { applyEnvironment(it, announce = true) }
+
+        // A street leg that the environment never released. See considerStalledHandoff:
+        // silence is the worst answer for someone who cannot look at the screen to find out
+        // why the journey they asked for never began.
+        if (journey.isAwaitingOutdoorHandoff && awaitingHandoffSinceMs > 0L) {
+            val waited = System.currentTimeMillis() - awaitingHandoffSinceMs
+            val action = journey.considerStalledHandoff(hasUsableFix(), waited)
+            if (action !is com.example.drishya.navigation.JourneyCoordinator.Action.None) {
+                VoiceLog.record(
+                    VoiceLog.Stage.ACTION,
+                    "handoff stalled ${waited}ms; starting street leg anyway"
+                )
+                awaitingHandoffSinceMs = 0L
+                perform(action)
+            }
+        }
 
         if (DrishyaState.environment == DrishyaState.Environment.OUTDOOR) {
             compassSensor.updateDeclination(location.latitude, location.longitude, location.altitude.toFloat())
@@ -798,6 +1300,21 @@ class NavigationForegroundService : LifecycleService() {
     }
 
     /**
+     * Ends the current journey completely, whoever asked for it.
+     *
+     * There are two ways to cancel — the spoken "stop" and the map screen's button — and
+     * they MUST leave the same state behind. They didn't: the spoken one cleared only the
+     * goal, so the coordinator kept its leg and its pending street destination and re-armed
+     * itself at the next environment change. Cancelling has to mean cancelled, so both
+     * callers come through here.
+     */
+    private fun tearDownNavigation() {
+        journey.cancel()
+        DrishyaState.setNavigationGoal("NONE")
+        DrishyaState.clearOutdoorRoute()
+    }
+
+    /**
      * Carries out whatever the journey coordinator decided. Kept in one place so the
      * indoor leg, the outdoor leg and the handoff between them all go through the same
      * code path — the alternative is three near-identical blocks that drift apart.
@@ -805,11 +1322,11 @@ class NavigationForegroundService : LifecycleService() {
     private fun perform(action: com.example.drishya.navigation.JourneyCoordinator.Action) {
         when (action) {
             is com.example.drishya.navigation.JourneyCoordinator.Action.RouteIndoor -> {
-                speakerManager.speak(action.say, SpeechClass.INSTRUCTION)
+                speakerManager.speak(action.say, SpeechPriority.NAVIGATION)
                 DrishyaState.setNavigationGoal(action.nodeToken)
             }
             is com.example.drishya.navigation.JourneyCoordinator.Action.StartOutdoor -> {
-                speakerManager.speak(action.say, SpeechClass.INSTRUCTION)
+                speakerManager.speak(action.say, SpeechPriority.NAVIGATION)
                 DrishyaState.setNavigationGoal(
                     action.destination.name,
                     action.destination.lat,
@@ -817,7 +1334,7 @@ class NavigationForegroundService : LifecycleService() {
                 )
             }
             is com.example.drishya.navigation.JourneyCoordinator.Action.Say ->
-                speakerManager.speak(action.text, SpeechClass.INSTRUCTION)
+                speakerManager.speak(action.text, SpeechPriority.NAVIGATION)
             com.example.drishya.navigation.JourneyCoordinator.Action.None -> {}
         }
     }
@@ -852,17 +1369,14 @@ class NavigationForegroundService : LifecycleService() {
     /** Reads out what is around the user, numbered so it can be chosen from by voice. */
     private fun speakNearbyPlaces() {
         if (!placeSearchProvider.isAvailable) {
-            speakerManager.speak("Place search isn't set up.", SpeechClass.INSTRUCTION)
+            answer("Place search isn't set up.")
             return
         }
         if (DrishyaState.currentLatitude == 0.0 && DrishyaState.currentLongitude == 0.0) {
-            speakerManager.speak(
-                "I don't have your location yet. Step outside and try again.",
-                SpeechClass.INSTRUCTION
-            )
+            answer("I don't have your location yet. Step outside and try again.")
             return
         }
-        speakerManager.speak("Looking around.", SpeechClass.INSTRUCTION)
+        answer("Looking around.")
         placeSearchProvider.searchPlaces(
             query = "places to visit",
             nearLat = DrishyaState.currentLatitude,
@@ -880,21 +1394,25 @@ class NavigationForegroundService : LifecycleService() {
         what: String
     ) {
         if (places.isEmpty()) {
-            speakerManager.speak("I couldn't find anything $what.", SpeechClass.INSTRUCTION)
+            answer("I couldn't find anything $what.")
             return
         }
         val shortlist = places.take(SPOKEN_RESULTS)
         offeredPlaces = shortlist
         offeredAtMs = System.currentTimeMillis()
 
+        // The whole list is built as ONE utterance. Speaking each entry as its own request
+        // is what used to leave a user hearing "Apollo Phar—" before the next call cut in.
         val spoken = shortlist.mapIndexed { index, place ->
             val away = place.distanceM?.let { ", ${it.roundToInt()} meters" } ?: ""
             "${index + 1}. ${place.name}$away"
         }.joinToString(". ")
-        speakerManager.speak(
-            "$spoken. Say the number to go there.",
-            SpeechClass.INSTRUCTION
-        )
+
+        // The numbers only mean something while the list is still open, so say so and put
+        // the conversation into the state where a bare "number two" is understood.
+        goTo(ConversationState.DESTINATION_SELECTION)
+        commandModeRequested = true
+        answer("$spoken. Say the number to go there.")
     }
 
     /**
@@ -910,17 +1428,14 @@ class NavigationForegroundService : LifecycleService() {
         val remaining = if (fresh) offeredPlaces.filter { !it.name.equals(current, true) } else emptyList()
 
         if (remaining.isEmpty()) {
-            speakerManager.speak(
-                "I don't have another option for that. Say the place again to search once more.",
-                SpeechClass.INSTRUCTION
-            )
+            answer("I don't have another option for that. Say the place again to search once more.")
             return
         }
         val next = remaining.first()
         // Drop it from the pool so repeating the command keeps moving down the list.
         offeredPlaces = offeredPlaces.filter { !it.name.equals(next.name, true) }
         val away = next.distanceM?.let { ", ${it.roundToInt()} meters away" } ?: ""
-        speakerManager.speak("Going to ${next.name}$away instead.", SpeechClass.INSTRUCTION)
+        answer("Going to ${next.name}$away instead.")
         startJourneyTo(next.name, next.lat, next.lng)
     }
 
@@ -928,18 +1443,12 @@ class NavigationForegroundService : LifecycleService() {
     private fun handleResultChoice(position: Int?) {
         val fresh = System.currentTimeMillis() - offeredAtMs <= OFFER_VALID_MS
         if (offeredPlaces.isEmpty() || !fresh) {
-            speakerManager.speak(
-                "I don't have a list open. Say, find, and a place name.",
-                SpeechClass.INSTRUCTION
-            )
+            answer("I don't have a list open. Say, find, and a place name.")
             return
         }
         val place = position?.let { offeredPlaces.getOrNull(it - 1) }
         if (place == null) {
-            speakerManager.speak(
-                "That wasn't one of the ${offeredPlaces.size} options.",
-                SpeechClass.INSTRUCTION
-            )
+            answer("That wasn't one of the ${offeredPlaces.size} options.")
             return
         }
         offeredPlaces = emptyList()
@@ -955,6 +1464,15 @@ class NavigationForegroundService : LifecycleService() {
      * completely different navigation problems.
      */
     private fun startJourneyTo(name: String, lat: Double, lng: Double) {
+        // Same rule as the spoken destination guard: a route started mid-recording walks
+        // the user away from the building they are surveying. This path comes from the map
+        // screen's picker rather than from speech, and it was the one way to arm a journey
+        // that the guard never saw — it would then fire by itself at the next handoff.
+        if (mapRecorder.isRecording) {
+            VoiceLog.record(VoiceLog.Stage.ACTION, "refused journey to $name during recording")
+            answer("Still recording. Say, finish mapping, first.")
+            return
+        }
         val action = journey.requestOutdoorDestination(
             com.example.drishya.navigation.JourneyCoordinator.Destination(name, lat, lng),
             when (DrishyaState.environment) {
@@ -964,9 +1482,17 @@ class NavigationForegroundService : LifecycleService() {
                     com.example.drishya.navigation.EnvironmentDetector.Environment.INDOOR
                 else -> com.example.drishya.navigation.EnvironmentDetector.Environment.UNKNOWN
             },
-            exitToken = resolveExitToken()
+            exitToken = resolveExitToken(),
+            // A GPS fix at all means the phone can see satellites, which is better evidence
+            // of being outdoors than an undecided detector is of being indoors.
+            hasUsableFix = hasUsableFix()
         )
+        awaitingHandoffSinceMs = if (journey.isAwaitingOutdoorHandoff) System.currentTimeMillis() else 0L
         firebaseManager.addLog("NAVIGATION", "Journey requested to $name (leg=${journey.leg})")
+        // The conversation now has a subject. "How far?" and "what's next?" work from here on
+        // without the user restating where they are going.
+        conversation.rememberDestination(name)
+        goTo(ConversationState.NAVIGATING)
         perform(action)
     }
 
@@ -1082,16 +1608,36 @@ class NavigationForegroundService : LifecycleService() {
      * the one the phone could manage alone, which is what they had before.
      */
     private fun handleReadText() {
-        val capture = DrishyaState.requestOcrFrame
-        if (capture == null) {
-            speakerManager.speak(
-                "The camera isn't running. Open the app and try again.",
-                SpeechClass.INSTRUCTION
-            )
-            return
+        // ── Start the camera rather than refusing ──
+        //
+        // This used to answer "the camera isn't running, open the app and try again" and
+        // stop there. That is a useless instruction for the person this app is for: they
+        // cannot see whether the app is open, and the service is perfectly capable of
+        // binding the camera itself — it does so at startup. Any moment where the bind had
+        // not happened yet, or the UI had just released it, turned "read this" into a dead
+        // end for no reason.
+        if (DrishyaState.requestOcrFrame == null) {
+            VoiceLog.record(VoiceLog.Stage.ACTION, "no camera bound for read; starting one")
+            visionManager.startCamera(this)
         }
 
-        speakerManager.speak("Reading.", SpeechClass.INSTRUCTION)
+        conversation.transition(ConversationState.READING_TEXT)
+        readTextInFlight = true
+        answer("Reading text.", SpeechPriority.DIRECT_ANSWER)
+
+        // A network round trip can take several seconds, and silence is indistinguishable
+        // from the app having ignored the request when there is no screen to glance at.
+        // One reassurance, only if it is actually taking a while.
+        lifecycleScope.launch {
+            delay(SLOW_READ_NOTICE_MS)
+            if (readTextInFlight) {
+                speakerManager.queueSpeech(
+                    "Still reading. One moment.",
+                    SpeechPriority.READING,
+                    dedupeKey = "ocr_slow"
+                )
+            }
+        }
 
         // Ask the camera OWNER for a fresh frame. Scavenging whatever a background lane
         // last cached was the bug: the OCR lane only runs at full rate while navigation
@@ -1099,17 +1645,41 @@ class NavigationForegroundService : LifecycleService() {
         // screen — so "read this" answered "no text detected" almost every time.
         val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
 
-        capture { frame ->
-            if (!delivered.compareAndSet(false, true)) return@capture
-            lifecycleScope.launch { readFrame(frame) }
-        }
-
-        // A frame only arrives if the camera is actually producing them; if it isn't, the
-        // user must hear something rather than silence.
         lifecycleScope.launch {
+            // Binding CameraX is asynchronous, so the capture hook may not exist for a few
+            // hundred milliseconds after the start above. Wait for it rather than giving up
+            // on the first look — the whole point of starting the camera was to use it.
+            var waited = 0L
+            var capture = DrishyaState.requestOcrFrame
+            while (capture == null && waited < CAMERA_BIND_WAIT_MS) {
+                delay(100L)
+                waited += 100L
+                capture = DrishyaState.requestOcrFrame
+            }
+
+            if (capture == null) {
+                VoiceLog.record(VoiceLog.Stage.FAILURE, "camera never bound for read text")
+                if (delivered.compareAndSet(false, true)) readFrame(null)
+                return@launch
+            }
+
+            capture { frame ->
+                if (!delivered.compareAndSet(false, true)) {
+                    // The timeout below already answered, so nothing downstream will ever
+                    // see this frame — and readFrame, which is what normally recycles it,
+                    // is not going to run. Release it here or every timed-out read strands
+                    // a full-resolution bitmap.
+                    if (frame != null && !frame.isRecycled) frame.recycle()
+                    return@capture
+                }
+                lifecycleScope.launch { readFrame(frame) }
+            }
+
+            // A frame only arrives if the camera is actually producing them; if it isn't,
+            // the user must hear something rather than silence.
             delay(FRAME_WAIT_MS)
             if (delivered.compareAndSet(false, true)) {
-                Log.w("NavService", "No camera frame within ${FRAME_WAIT_MS}ms for read text")
+                VoiceLog.record(VoiceLog.Stage.FAILURE, "no camera frame within ${FRAME_WAIT_MS}ms")
                 readFrame(null)
             }
         }
@@ -1117,7 +1687,7 @@ class NavigationForegroundService : LifecycleService() {
 
     /** Runs cloud OCR on [frame], falling back to the most recent on-device reading. */
     private suspend fun readFrame(frame: android.graphics.Bitmap?) {
-        val cloudText = if (frame != null && cloudVisionOcr.isAvailable) {
+        val cloud = if (frame != null && cloudVisionOcr.isAvailable) {
             withContext(Dispatchers.IO) {
                 try {
                     cloudVisionOcr.read(frame)
@@ -1130,25 +1700,46 @@ class NavigationForegroundService : LifecycleService() {
             null
         }
 
+        readTextInFlight = false
+        // Whatever "still reading" was queued is now stale news; it must not be spoken
+        // after the answer it was apologising for.
+        speakerManager.cancelQueuedByKey("ocr_slow")
+
         // The on-device lane's text arrives over the shared vision bus, so it is available
         // whichever pipeline owns the camera.
-        val text = cloudText ?: lastSeenOcrText
+        val block = cloud?.block ?: lastSeenOcrText
+        VoiceLog.record(
+            VoiceLog.Stage.API,
+            "OCR via ${if (cloud != null) "Cloud Vision" else "on-device"}: " +
+                "${cloud?.wordCount ?: 0} words, confidence ${cloud?.confidence}"
+        )
         firebaseManager.addLog(
             type = "TEXT_READING",
-            description = "Read via ${if (cloudText != null) "Cloud Vision" else "on-device"}: ${text.take(120)}"
+            description = "Read via ${if (cloud != null) "Cloud Vision" else "on-device"}: ${block.take(120)}"
         )
-        speakerManager.speak(readTextReply(text), SpeechClass.INSTRUCTION)
+        answer(readTextReply(block, cloud?.confidence), SpeechPriority.READING)
+        goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
     }
 
     /**
-     * Shapes raw OCR into a sentence a speech engine can actually read, then wraps it.
-     * OCR returns a page LAYOUT, not prose — see SpokenText for what that costs if it is
-     * spoken unchanged.
+     * Shapes raw OCR into something a person can act on.
+     *
+     * Two things beyond the shaping SpokenText does. The reply says "I can read this",
+     * because the user cannot see what the camera is pointed at and needs to know the words
+     * are coming from the world rather than from the app. And when Vision reports low
+     * confidence it says so — presenting a shaky guess in the same voice as a certain one is
+     * the failure mode that gets somebody walking through the wrong door.
      */
-    private fun readTextReply(raw: String): String {
+    private fun readTextReply(raw: String, confidence: Float?): String {
         val spoken = com.example.drishya.vision.SpokenText.forSpeech(raw)
-        return if (spoken.isNotBlank()) "Text reads: $spoken"
-        else "No text detected. Point the camera at the text and try again."
+        if (spoken.isBlank()) {
+            return "I can't find any clear text. Try moving the camera closer, or straight on."
+        }
+        return if (confidence != null && confidence < LOW_OCR_CONFIDENCE) {
+            "I can only read part of this: $spoken That's all that's clear."
+        } else {
+            "I can read this: $spoken"
+        }
     }
 
     /**
@@ -1171,10 +1762,13 @@ class NavigationForegroundService : LifecycleService() {
 
     private fun startMapRecording(): String {
         if (mapRecorder.isRecording) {
-            return "Already recording. Walk to a place and say, mark, then its name."
+            return "Already recording."
         }
-        // Any active route would fight the recorder for the step stream.
-        if (DrishyaState.isNavigating) DrishyaState.setNavigationGoal("NONE")
+        // Any active route would fight the recorder for the step stream. Clearing the GOAL
+        // alone left the journey coordinator holding its pending street destination, so
+        // walking out of the building mid-survey handed off to it and started guiding the
+        // user away — the very thing the voice guard below refuses to do on request.
+        tearDownNavigation()
 
         // The heading baseline must be the user's facing RIGHT NOW: every recorded
         // coordinate is relative to it, and so is the map that comes out.
@@ -1184,7 +1778,7 @@ class NavigationForegroundService : LifecycleService() {
             firebaseManager.addLog(type = "MAPPING", description = "Map recording started")
             // Kept short on purpose: during a recording every extra word delays the next
             // mark, and the full instructions are on screen in the Map tab.
-            val message = "Recording. Walk and name each place."
+            val message = "Recording. At each place say, mark, and its name."
             publishMappingStatus(message)
             message
         } else {
@@ -1196,7 +1790,7 @@ class NavigationForegroundService : LifecycleService() {
     /** Records the user's current position under a spoken name. */
     private fun handleMarkPlace(rawName: String) {
         if (!mapRecorder.isRecording) {
-            speakerManager.speak("Not recording. Say, start mapping.", SpeechClass.INSTRUCTION)
+            answer("Not recording. Say, start mapping.")
             return
         }
         val response = when (val result = mapRecorder.mark(rawName)) {
@@ -1224,7 +1818,18 @@ class NavigationForegroundService : LifecycleService() {
         // survives being missed in a noisy corridor.
         earconPlayer.soft()
         publishMappingStatus(response)
-        speakerManager.speak(response, SpeechClass.INSTRUCTION)
+        answer(response)
+
+        // ── Settle back into MAPPING, or only the FIRST place could ever be named ──
+        //
+        // This handler returns early from the command dispatch, so it never reaches the
+        // block that normally moves PROCESSING_COMMAND back to a resting state. The
+        // conversation therefore stayed in PROCESSING_COMMAND after a mark — and
+        // PROCESSING_COMMAND does not accept follow-ups, which is the only reason a bare
+        // room name is read as a name at all while recording. The result was a recording
+        // that took its first place and went deaf to every one after it: "kitchen" came
+        // back UNKNOWN, failed the wake-word gate, and was dropped in silence.
+        if (mapRecorder.isRecording) goTo(ConversationState.MAPPING)
     }
 
     /**
@@ -1235,9 +1840,9 @@ class NavigationForegroundService : LifecycleService() {
         val (message, savedNewMap) = finishMapRecording()
         publishMappingStatus(message)
         if (savedNewMap) {
-            speakerManager.speak(message, SpeechClass.INSTRUCTION) { restartSelfForNewMap() }
+            answer(message) { restartSelfForNewMap() }
         } else {
-            speakerManager.speak(message, SpeechClass.INSTRUCTION)
+            answer(message)
         }
     }
 
@@ -1293,21 +1898,18 @@ class NavigationForegroundService : LifecycleService() {
      */
     private fun startOutdoorPlaceNavigation(query: String) {
         if (!placeSearchProvider.isAvailable) {
-            speakerManager.speak(
-                "Outdoor place search isn't set up. I can only navigate places on the indoor map.",
-                SpeechClass.INSTRUCTION
-            )
+            goTo(ConversationState.IDLE)
+            answer("Outdoor place search isn't set up. I can only navigate places on the indoor map.")
             return
         }
         if (DrishyaState.currentLatitude == 0.0 && DrishyaState.currentLongitude == 0.0) {
-            speakerManager.speak(
-                "I don't have your location yet. Step outside or wait a moment, then try again.",
-                SpeechClass.INSTRUCTION
-            )
+            goTo(ConversationState.IDLE)
+            answer("I don't have your location yet. Step outside or wait a moment, then try again.")
             return
         }
 
-        speakerManager.speak("Looking for $query.", SpeechClass.INSTRUCTION)
+        goTo(ConversationState.SEARCHING_DESTINATION)
+        answer("Looking for $query.")
         placeSearchProvider.searchPlaces(
             query = query,
             nearLat = DrishyaState.currentLatitude,
@@ -1315,11 +1917,13 @@ class NavigationForegroundService : LifecycleService() {
             limit = SPOKEN_RESULTS
         ) { places ->
             if (places.isEmpty()) {
-                speakerManager.speak(
-                    "I couldn't find $query nearby. Try saying the name differently.",
-                    SpeechClass.INSTRUCTION
-                )
+                // Never the API's words. "I couldn't find that place" is something the user
+                // can act on; a status code is not.
+                VoiceLog.record(VoiceLog.Stage.API, "place lookup returned nothing for \"$query\"")
                 firebaseManager.addLog(type = "NAVIGATION", description = "Place lookup failed: $query")
+                askForDestination(
+                    "I couldn't find $query nearby. Which place would you like?"
+                )
                 return@searchPlaces
             }
 
@@ -1336,11 +1940,20 @@ class NavigationForegroundService : LifecycleService() {
             offeredPlaces = places
             offeredAtMs = System.currentTimeMillis()
 
+            // ONE complete sentence, assembled before a word of it is spoken.
+            //
+            // This is the fix for half-announced places. It was never a TTS bug: the app
+            // spoke "Looking for Apollo Pharmacy", then spoke the result, and the second
+            // call flushed the first mid-word. Whether the user heard a whole place name
+            // depended on how fast the network answered. Both messages are now queued and
+            // each is spoken to its end.
             val away = nearest.distanceM?.let { ", ${it.roundToInt()} meters away" } ?: ""
-            val alternatives = if (places.size > 1) {
-                " Say, next option, for a different one."
-            } else ""
-            speakerManager.speak("Going to ${nearest.name}$away.$alternatives", SpeechClass.INSTRUCTION)
+            // No "say next option for a different one" tacked on. The user is being told
+            // where they are being taken, at the moment a street journey starts; offering
+            // an alternative in the same breath makes the sentence longer for everyone in
+            // order to advertise a command to the few who want it. "Next option" still
+            // works whenever it is spoken — it simply is not recited unprompted.
+            answer("Going to ${nearest.name}$away.")
 
             startJourneyTo(nearest.name, nearest.lat, nearest.lng)
         }

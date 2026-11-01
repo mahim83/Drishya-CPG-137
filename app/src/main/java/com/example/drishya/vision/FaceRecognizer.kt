@@ -130,11 +130,18 @@ class FaceRecognizer(private val context: Context) {
             val raw = imageProxy.toBitmap()
             if (rotation != 0) {
                 val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                // Rotating allocates a SECOND full-size bitmap; the source has no reader
+                // left once it exists. Not freeing it meant every rotated frame — which is
+                // every frame on a phone held upright — left one behind.
                 Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                    .also { if (it !== raw) raw.recycle() }
             } else raw
         } catch (e: Exception) {
             Log.w(TAG, "Frame conversion failed: ${e.message}")
-            imageProxy.close()
+            // No close here: the finally below runs on the way out of this return and is
+            // the single owner of the proxy. Closing in both places double-closed every
+            // failed conversion, which CameraX reports as "Image is already closed" from
+            // the analyzer thread and which miscounts the ImageReader's free slots.
             return
         } finally {
             imageProxy.close()
@@ -146,6 +153,7 @@ class FaceRecognizer(private val context: Context) {
             }
             .addOnFailureListener { e ->
                 Log.w(TAG, "Face detection failed: ${e.message}")
+                if (!bitmap.isRecycled) bitmap.recycle()
                 onResult(emptyList())
             }
     }
@@ -163,7 +171,7 @@ class FaceRecognizer(private val context: Context) {
                         isFrontOn(face, ENROLL_MAX_YAW_DEG)
                 cb(
                     if (usable) {
-                        listOfNotNull(embed(bitmap, face!!), embed(bitmap, face, mirror = true))
+                        listOfNotNull(embed(bitmap, face), embed(bitmap, face, mirror = true))
                     } else emptyList()
                 )
                 onResult(emptyList())
@@ -216,6 +224,12 @@ class FaceRecognizer(private val context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Face handling failed: ${e.message}")
             onResult(emptyList())
+        } finally {
+            // handleFaces has several early returns (enrollment, no faces, failure) and
+            // this lane runs for the whole life of the service. The frame is ours and
+            // nothing downstream keeps it — embeddings are plain float arrays — so it is
+            // released here rather than on all five paths individually.
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
     }
 

@@ -38,7 +38,9 @@ class SpokenTextTest {
 
     @Test
     fun `existing punctuation is respected rather than doubled`() {
-        assertEquals("Danger. Keep out.", SpokenText.forSpeech("Danger.\nKeep out."))
+        // The hazard prefix leads, because a warning word can sit anywhere in the text and
+        // the user cannot see which kind of sign they are pointing at.
+        assertEquals("Warning. Danger. Keep out.", SpokenText.forSpeech("Danger.\nKeep out."))
     }
 
     @Test
@@ -86,6 +88,47 @@ class SpokenTextTest {
     }
 
     // ── Script detection, for picking the right voice ──
+
+    // ── Signage that means something a speech engine would otherwise drop ──
+
+    @Test
+    fun `an arrow becomes a direction the listener can act on`() {
+        // An arrow is the most useful thing on a wayfinding sign and the least useful thing
+        // to a TTS engine, which skips it silently.
+        assertEquals("EXIT, to your right.", SpokenText.forSpeech("EXIT →"))
+        assertEquals("EXIT, to your left.", SpokenText.forSpeech("← EXIT"))
+        assertEquals("Reception, straight ahead.", SpokenText.forSpeech("Reception ↑"))
+    }
+
+    @Test
+    fun `typed arrows are handled as well as the glyphs`() {
+        assertEquals("Lift, to your right.", SpokenText.forSpeech("Lift ->"))
+        assertEquals("Stairs, to your left.", SpokenText.forSpeech("Stairs <-"))
+    }
+
+    @Test
+    fun `a hazard is announced before the sign is read`() {
+        assertEquals(
+            "Warning. DANGER HIGH VOLTAGE.",
+            SpokenText.forSpeech("DANGER HIGH VOLTAGE")
+        )
+    }
+
+    @Test
+    fun `an ordinary notice is not dressed up as a hazard`() {
+        // A prefix that fires on everything stops carrying information. An emergency exit
+        // is the way OUT of danger, and "Warning" in front of it says the opposite.
+        assertEquals(
+            "Please use the side entrance during construction.",
+            SpokenText.forSpeech("Please use the side\nentrance during construction.")
+        )
+        assertEquals("EMERGENCY EXIT.", SpokenText.forSpeech("EMERGENCY EXIT"))
+    }
+
+    @Test
+    fun `a room range reads as a range`() {
+        assertEquals("ROOMS 201 to 210.", SpokenText.forSpeech("ROOMS 201-210"))
+    }
 
     @Test
     fun `devanagari is detected so a Hindi voice can be chosen`() {

@@ -37,10 +37,28 @@ class CloudVisionOcr {
     val isAvailable: Boolean get() = apiKey.isNotBlank()
 
     /**
+     * What one read produced.
+     *
+     * [lines] are in reading order — reconstructed from the bounding boxes by [OcrLayout],
+     * not the order the API happened to return them. [confidence] is the mean block
+     * confidence Vision reported, so the caller can say "I can read part of it" instead of
+     * presenting a shaky guess as though it were certain.
+     */
+    data class Result(
+        val lines: List<String>,
+        val confidence: Float?,
+        val locale: String?,
+        val wordCount: Int
+    ) {
+        val block: String get() = lines.joinToString("\n")
+        val isEmpty: Boolean get() = lines.isEmpty()
+    }
+
+    /**
      * Reads all text in [bitmap]. Blocking — call from a background thread.
      * Returns null when the request fails, so the caller can fall back.
      */
-    fun read(bitmap: Bitmap): String? {
+    fun read(bitmap: Bitmap): Result? {
         if (!isAvailable) return null
 
         val jpeg = ByteArrayOutputStream().use { out ->
@@ -98,15 +116,98 @@ class CloudVisionOcr {
         }
     }
 
-    private fun parseText(json: String): String? {
+    /**
+     * Turns the response into ordered lines.
+     *
+     * The interesting part is what is NOT done here: the old version took
+     * `fullTextAnnotation.text` — a flat string — and replaced newlines with commas,
+     * discarding every coordinate the API had returned. That works for one centred sign and
+     * silently scrambles anything laid out in columns, because the flat text interleaves
+     * them line by line. The per-word boxes are now kept and handed to [OcrLayout], which
+     * decides reading order from geometry.
+     *
+     * `textAnnotations[0]` is the whole page; entries after it are individual words with
+     * boxes, which is exactly the shape the layout pass wants.
+     */
+    private fun parseText(json: String): Result? {
         val response = JSONObject(json).optJSONArray("responses")?.optJSONObject(0) ?: return null
         response.optJSONObject("error")?.let {
             Log.w(TAG, "Vision API error: ${it.optString("message")}")
             return null
         }
-        val text = response.optJSONObject("fullTextAnnotation")?.optString("text").orEmpty()
-        // Signs wrap across lines; spoken aloud those breaks become confusing pauses.
-        return text.replace(Regex("\\s*\\n\\s*"), ", ").trim().ifBlank { null }
+
+        val annotations = response.optJSONArray("textAnnotations")
+        val words = ArrayList<OcrLayout.Word>()
+        if (annotations != null) {
+            for (i in 1 until annotations.length()) { // 0 is the whole page, not a word
+                val item = annotations.optJSONObject(i) ?: continue
+                val text = item.optString("description").trim()
+                if (text.isEmpty()) continue
+                boundsOf(item.optJSONObject("boundingPoly"))?.let { (l, t, r, b) ->
+                    words.add(OcrLayout.Word(text, l, t, r, b))
+                }
+            }
+        }
+
+        val locale = annotations?.optJSONObject(0)?.optString("locale")?.takeIf { it.isNotBlank() }
+        val confidence = meanBlockConfidence(response.optJSONObject("fullTextAnnotation"))
+
+        val lines = if (words.isNotEmpty()) {
+            OcrLayout.readingOrder(words)
+        } else {
+            // No per-word boxes (rare, but the API is entitled to omit them). Fall back to
+            // the flat text with its own line breaks preserved — degraded ordering is far
+            // better than reporting no text at all.
+            response.optJSONObject("fullTextAnnotation")
+                ?.optString("text")
+                .orEmpty()
+                .split('\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        }
+
+        if (lines.isEmpty()) return null
+        return Result(lines = lines, confidence = confidence, locale = locale, wordCount = words.size)
+    }
+
+    /** Axis-aligned bounds of a boundingPoly's vertices. Absent coordinates mean zero. */
+    private fun boundsOf(poly: JSONObject?): Quad? {
+        val vertices = poly?.optJSONArray("vertices") ?: return null
+        if (vertices.length() == 0) return null
+        var left = Int.MAX_VALUE
+        var top = Int.MAX_VALUE
+        var right = Int.MIN_VALUE
+        var bottom = Int.MIN_VALUE
+        for (i in 0 until vertices.length()) {
+            val v = vertices.optJSONObject(i) ?: continue
+            val x = v.optInt("x", 0)
+            val y = v.optInt("y", 0)
+            if (x < left) left = x
+            if (y < top) top = y
+            if (x > right) right = x
+            if (y > bottom) bottom = y
+        }
+        if (left > right || top > bottom) return null
+        return Quad(left, top, right, bottom)
+    }
+
+    private data class Quad(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
+    /** Mean of the per-block confidences, or null when Vision reported none. */
+    private fun meanBlockConfidence(fullText: JSONObject?): Float? {
+        val pages = fullText?.optJSONArray("pages") ?: return null
+        var sum = 0.0
+        var count = 0
+        for (p in 0 until pages.length()) {
+            val blocks = pages.optJSONObject(p)?.optJSONArray("blocks") ?: continue
+            for (b in 0 until blocks.length()) {
+                val block = blocks.optJSONObject(b) ?: continue
+                if (!block.has("confidence")) continue
+                sum += block.optDouble("confidence", 0.0)
+                count++
+            }
+        }
+        return if (count == 0) null else (sum / count).toFloat()
     }
 
     private fun scaleForUpload(bitmap: Bitmap): Bitmap {

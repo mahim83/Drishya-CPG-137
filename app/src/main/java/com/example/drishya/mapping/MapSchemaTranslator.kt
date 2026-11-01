@@ -8,7 +8,7 @@ import org.json.JSONException
 import org.json.JSONObject
 
 /**
- * Converts the Gemini floor-plan schema (type: landmark|junction, edges as {from,to})
+ * Converts the AI floor-plan schema (type: landmark|junction, edges as {from,to})
  * into Drishya's indoor_map.json schema (hidden junctions, edges as ["A","B"] pairs),
  * cleaning up the model's usual imperfections along the way:
  *
@@ -78,7 +78,7 @@ object MapSchemaTranslator {
                     // Generic signage words are poison: aliases feed OCR matching, and a
                     // room aliased "EXIT" teleports the position estimate to it whenever
                     // the camera reads any exit sign in the corridor (observed live —
-                    // Gemini aliases entrances as EXIT/FRONT DOOR). Short aliases are
+                    // the model aliases entrances as EXIT/FRONT DOOR). Short aliases are
                     // dropped too: 2-3 letters substring-match OCR noise constantly.
                     if (a.length >= 4 && a !in BLOCKED_ALIASES) aliases.add(a)
                 }

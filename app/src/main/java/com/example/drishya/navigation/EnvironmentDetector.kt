@@ -44,10 +44,36 @@ class EnvironmentDetector {
      * Returns the new environment when it CHANGED this call, else null — so callers can
      * announce transitions without tracking previous state themselves.
      */
-    fun noteFix(accuracyM: Float): Environment? {
+    @JvmOverloads
+    fun noteFix(accuracyM: Float, satellitesInFix: Int = UNKNOWN_SATELLITES): Environment? {
         if (isManuallyOverridden) return null
 
         when {
+            // ── Satellites outrank accuracy, when we know them ──
+            //
+            // Reported accuracy cannot distinguish a real fix from a WiFi lookup. The field
+            // device was handing the app a position it labelled 20 m while the GNSS chip
+            // reported zero satellites and zero signal — that number came from access-point
+            // triangulation, and 20 m of claimed accuracy around a point that is itself a
+            // street away is worse than useless.
+            //
+            // Seeing satellites means sky. Seeing none, with the receiver running, means a
+            // roof. That is a direct observation rather than an inference from a number the
+            // platform computed for a different purpose.
+            satellitesInFix >= SATELLITES_MEAN_OUTDOORS -> {
+                outdoorVotes++
+                indoorVotes = 0
+            }
+            satellitesInFix in 0 until SATELLITES_MEAN_INDOORS -> {
+                indoorVotes++
+                outdoorVotes = 0
+            }
+            satellitesInFix != UNKNOWN_SATELLITES -> {
+                // Some satellites, but not enough to be sure either way: the same doorway
+                // band as below, and it decides nothing for the same reason.
+                return null
+            }
+
             accuracyM in 0f..OUTDOOR_ACCURACY_M -> {
                 outdoorVotes++
                 indoorVotes = 0
@@ -97,8 +123,16 @@ class EnvironmentDetector {
     }
 
     companion object {
-        /** At least this good ⇒ counts as a vote for open sky. */
-        const val OUTDOOR_ACCURACY_M = 15f
+        /**
+         * At least this good ⇒ counts as a vote for open sky.
+         *
+         * Raised from 15 m after field logs settled it. The device sat outdoors in Patiala
+         * reporting 20.4 m — a perfectly ordinary figure for a phone among buildings — which
+         * landed in the undecided band below, so the detector never committed to OUTDOOR and
+         * every street journey silently refused to start. 15 m is an open-field number, not
+         * a town one.
+         */
+        const val OUTDOOR_ACCURACY_M = 28f
 
         /**
          * This bad (or no fix) ⇒ counts as a vote for indoors.
@@ -108,13 +142,35 @@ class EnvironmentDetector {
          * wanders across a narrow band all day, and every crossing was a state change.
          * Readings between 15 m and 45 m now decide nothing at all.
          */
-        const val INDOOR_ACCURACY_M = 45f
+        const val INDOOR_ACCURACY_M = 55f
 
-        /** Consecutive agreeing fixes needed to switch. At a 5 s location cadence this is
-         * roughly twenty seconds of consistent evidence before the mode moves. */
-        const val REQUIRED_VOTES = 4
+        /**
+         * Consecutive agreeing fixes needed to switch.
+         *
+         * Reduced from 4. At a 5 s location cadence four fixes is twenty seconds of standing
+         * still before the app will admit you are outside, and the whole outdoor journey is
+         * gated behind that. Three still rejects a single lucky fix, which is what the vote
+         * is actually for.
+         */
+        const val REQUIRED_VOTES = 3
 
         /** Stand-in accuracy for "no fix at all". */
         const val NO_FIX_ACCURACY_M = 9999f
+
+        /** Passed when the caller has no GNSS status to offer; falls back to accuracy. */
+        const val UNKNOWN_SATELLITES = -1
+
+        /**
+         * Satellites used in the fix that mean open sky. Four is the geometric minimum for
+         * a 3D position, so at or above it the receiver genuinely has a view of the sky.
+         */
+        const val SATELLITES_MEAN_OUTDOORS = 4
+
+        /**
+         * Below this, the receiver is running and seeing nothing, which is a roof. Kept at
+         * 1 so that "some signal, not enough" decides nothing instead of guessing — the
+         * same hysteresis principle as the accuracy band.
+         */
+        const val SATELLITES_MEAN_INDOORS = 1
     }
 }

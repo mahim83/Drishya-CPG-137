@@ -48,4 +48,45 @@ class IndoorMapTest {
         ],"edges":[["A","B"]]}"""
         assertThrows(IllegalArgumentException::class.java) { IndoorMap(bad) }
     }
+
+    @Test
+    fun `a room the user named themselves resolves under the spoken synonym`() {
+        // The voice vocabulary normalises "bedroom" onto SLEEPING_ROOM, which is what the
+        // BUNDLED map calls that room. A map the user recorded themselves simply has a node
+        // called BEDROOM — so their own room, on their own active map, could not be reached
+        // by the word they had named it with. Reported as "bedroom is on my active map, why
+        // is it not on this map".
+        val recorded = """
+            {
+              "nodes": [
+                { "id": "ENTRANCE", "displayName": "Entrance", "x": 0.0, "y": 0.0 },
+                { "id": "BEDROOM", "displayName": "Bedroom", "x": 0.0, "y": 4.0 }
+              ],
+              "edges": [["ENTRANCE", "BEDROOM"]]
+            }
+        """.trimIndent()
+        val map = IndoorMap(recorded)
+
+        assertEquals("BEDROOM", map.resolve("SLEEPING_ROOM")?.id)
+        assertEquals("BEDROOM", map.resolve("BEDROOM")?.id)
+        // The recorder's own starting node answers to the bundled map's word for it too.
+        assertEquals("ENTRANCE", map.resolve("LOBBY")?.id)
+    }
+
+    @Test
+    fun `synonyms never invent a room the map does not have`() {
+        val onlyEntrance = """
+            {
+              "nodes": [
+                { "id": "ENTRANCE", "displayName": "Entrance", "x": 0.0, "y": 0.0 },
+                { "id": "KITCHEN", "displayName": "Kitchen", "x": 0.0, "y": 3.0 }
+              ],
+              "edges": [["ENTRANCE", "KITCHEN"]]
+            }
+        """.trimIndent()
+        val map = IndoorMap(onlyEntrance)
+        assertNull(map.resolve("SLEEPING_ROOM"))
+        assertNull(map.resolve("WASHROOM"))
+        assertNull(map.resolve("GARDEN"))
+    }
 }

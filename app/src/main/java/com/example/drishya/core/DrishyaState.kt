@@ -55,8 +55,7 @@ object DrishyaState {
     var totalDistanceMeters: Float = 0.0f
         private set
 
-    /** Average stride length in meters used for distance estimation */
-    private const val STRIDE_LENGTH = 0.65f
+
 
     @Volatile
     var currentDirection: String = "Facing Forward"
@@ -187,6 +186,29 @@ object DrishyaState {
      */
     @Volatile
     var requestOcrFrame: ((onFrame: (android.graphics.Bitmap?) -> Unit) -> Unit)? = null
+
+    /**
+     * Satellites used in the current fix, or 0 when the position did not come from GNSS.
+     *
+     * Exposed because a position is not trustworthy just because it carries a small accuracy
+     * figure. A WiFi-derived fix can be labelled 20 m and still sit a street away, and the
+     * user has no way to notice that from a spoken answer — so the app has to know the
+     * difference and say so.
+     */
+    @Volatile
+    var satellitesInFix: Int = 0
+        private set
+
+    /** True when the position came from real satellites rather than network triangulation. */
+    val hasSatelliteFix: Boolean
+        get() = satellitesInFix >= MIN_SATELLITES_FOR_FIX
+
+    fun updateSatellites(count: Int) {
+        satellitesInFix = count
+    }
+
+    /** Geometric minimum for a 3D GNSS solution; below this the fix came from elsewhere. */
+    const val MIN_SATELLITES_FOR_FIX = 4
 
     /**
      * ── Camera ownership arbitration ──
@@ -517,9 +539,16 @@ object DrishyaState {
      * Increments the total step count.
      */
     @Synchronized
-    fun incrementStepCount() {
+    fun incrementStepCount(strideM: Float) {
         totalSteps++
-        totalDistanceMeters += STRIDE_LENGTH
+        // ── One stride length, not two ──
+        //
+        // This used to add a hardcoded 0.65 m per step while the recorder and the router
+        // measured with StepDetector.strideLengthM — 0.6 m by default, and continuously
+        // re-calibrated from OCR landmark fixes down to 0.4 or up to 1.1. So the distance
+        // shown and spoken disagreed with the distance actually navigated, by whatever the
+        // calibration had drifted to. The caller passes the real one.
+        totalDistanceMeters += strideM
     }
 
     /**

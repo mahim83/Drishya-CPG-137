@@ -86,6 +86,21 @@ class IndoorRouter(val map: IndoorMap) {
     var onStrideCalibrated: ((Float) -> Unit)? = null
 
     private var stepsSinceCalibration = 0
+
+    /**
+     * The last position known to be TRUE — the session anchor, or wherever the most recent
+     * OCR landmark fix put the user. Stride calibration measures from here.
+     *
+     * Without it the calibration measured the wrong quantity entirely: it used the gap
+     * between the ESTIMATE and the landmark, which is the estimate's ERROR, and divided
+     * that by the steps walked. Those are unrelated numbers. A user who walked 5 m in 4
+     * steps while the estimate advanced 2 m was reported as 0.75 m/step instead of 1.25,
+     * and a PERFECT estimate — zero error — measured as a zero-length walk and was thrown
+     * away. Since the result is smoothed back into StepDetector, that dragged the stride
+     * estimate down over a session and with it every distance the app announces.
+     */
+    private var lastFixX = 0.0f
+    private var lastFixY = 0.0f
     private val MIN_STEPS_FOR_CALIBRATION = 3
     private val MIN_CALIBRATION_DISTANCE_M = 1.0f
     private val MIN_STRIDE_M = 0.4f
@@ -340,17 +355,23 @@ class IndoorRouter(val map: IndoorMap) {
         val (ax, ay) = if (node.hidden) node.x to node.y else map.approachPoint(nodeId)
 
         if (stepsSinceCalibration >= MIN_STEPS_FOR_CALIBRATION) {
-            val dx = ax - currentX
-            val dy = ay - currentY
-            val measuredDistance = sqrt(dx * dx + dy * dy)
-            if (measuredDistance >= MIN_CALIBRATION_DISTANCE_M) {
-                val impliedStride = measuredDistance / stepsSinceCalibration
+            // Measure between two positions known to be TRUE — the previous fix and this
+            // one — because that span is what the user's legs actually covered. Straight
+            // line, so a route that curved between the two reads slightly short; that is
+            // the conservative direction, and the clamp below rejects anything absurd.
+            val dx = ax - lastFixX
+            val dy = ay - lastFixY
+            val walkedDistance = sqrt(dx * dx + dy * dy)
+            if (walkedDistance >= MIN_CALIBRATION_DISTANCE_M) {
+                val impliedStride = walkedDistance / stepsSinceCalibration
                 if (impliedStride in MIN_STRIDE_M..MAX_STRIDE_M) {
                     onStrideCalibrated?.invoke(impliedStride)
                 }
             }
         }
         stepsSinceCalibration = 0
+        lastFixX = ax
+        lastFixY = ay
 
         currentX = ax
         currentY = ay
@@ -412,6 +433,10 @@ class IndoorRouter(val map: IndoorMap) {
         currentY = 0.0f
         shadowX = 0.0f
         shadowY = 0.0f
+        // The anchor is the session's one free "true" position; stride calibration
+        // measures the first walk from here.
+        lastFixX = 0.0f
+        lastFixY = 0.0f
         currentPath = emptyList()
         pathIndex = 0
         activeGoalToken = null
@@ -753,8 +778,11 @@ class IndoorRouter(val map: IndoorMap) {
         // TTS speaking time + human reaction time before any turn correction may fire.
         private const val TURN_REACTION_GRACE_MS = 2500L
         private const val CORRECTION_COOLDOWN_MS = 5000L
+        // The lost message was thirty words long and, being urgent, was re-read on every
+        // footstep. Standing still and lost, a user needs two facts — stop, and what to do —
+        // and every word past those is one they have to wait through before they can speak.
 
         private const val LOST_INSTRUCTION =
-            "Stop. You may have gone the wrong way, and I have lost track of where you are. After the beep, say your destination again, or point the camera at a nearby room sign."
+            "Stop. I've lost track of where you are. Say your destination again."
     }
 }

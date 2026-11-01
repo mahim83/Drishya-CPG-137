@@ -41,7 +41,10 @@ object MapStore {
                 backup.delete()
                 target.copyTo(backup, overwrite = true)
             }
-            target.delete()
+            // No pre-delete. rename(2) replaces an existing file atomically, so removing
+            // the target first bought nothing and opened a window — however short — in
+            // which the user had no map at all. The whole point of this sequence is that
+            // there is never such a window.
             val renamed = tmp.renameTo(target)
             if (!renamed) {
                 // Rare filesystem refusal — fall back to a direct write of validated content.
@@ -53,6 +56,17 @@ object MapStore {
         } catch (e: Exception) {
             Log.e(TAG, "Map install failed: ${e.message}")
             tmp.delete()
+            // The backup existed only to be written. Nothing ever read it, so a failure
+            // partway through this sequence left the user with no map — and a map is a
+            // walk through a building, not a file they can fetch again.
+            if (!target.exists() && backup.exists()) {
+                try {
+                    backup.copyTo(target, overwrite = true)
+                    Log.i(TAG, "Restored the previous map from backup after a failed install")
+                } catch (restore: Exception) {
+                    Log.e(TAG, "Backup restore also failed: ${restore.message}")
+                }
+            }
             false
         }
     }

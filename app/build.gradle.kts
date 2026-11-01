@@ -29,10 +29,11 @@ android {
         // fields — never hardcoded in source, never committed.
         // Phone OTP is Firebase Phone Auth only (Blaze plan); the previous Twilio and
         // MSG91 fallbacks are gone, so no SMS-provider credentials are needed here.
-        val geminiApiKey = localProperties.getProperty("gemini.api.key") ?: ""
+        // Floor-plan ingestion runs on OpenAI (vision), not Groq/Gemini.
+        val openaiApiKey = localProperties.getProperty("openai.api.key") ?: ""
         val mapsApiKey = localProperties.getProperty("maps.api.key") ?: ""
 
-        buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
+        buildConfigField("String", "OPENAI_API_KEY", "\"$openaiApiKey\"")
         buildConfigField("String", "MAPS_API_KEY", "\"$mapsApiKey\"")
 
         // Same key surfaced as a manifest placeholder for any Google Maps SDK component
