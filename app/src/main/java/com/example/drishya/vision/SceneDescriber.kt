@@ -32,7 +32,14 @@ class SceneDescriber {
         val callable = try {
             // Both getInstance calls throw if Firebase never initialised (offline/mock mode,
             // missing google-services.json) — a "can't sign in" situation, not a crash.
-            if (FirebaseAuth.getInstance().currentUser == null) {
+            //
+            // Guests are not signed in to Firebase at all ("continue as guest" only sets a
+            // local flag), yet the function needs a caller identity for its daily cap. So a
+            // guest is signed in anonymously here, on first use — the same anonymous sign-in
+            // phone login already relies on. Asking what's in front of you must not depend
+            // on having made an account.
+            val auth = FirebaseAuth.getInstance()
+            if (auth.currentUser == null && !signInAnonymously(auth)) {
                 return Result.Failure(SceneReply.Reason.NOT_SIGNED_IN)
             }
             FirebaseFunctions.getInstance(FUNCTIONS_REGION)
@@ -63,6 +70,16 @@ class SceneDescriber {
             }
         }
     }
+
+    /** True once an anonymous Firebase user exists. Offline/disabled → false, never throws. */
+    private suspend fun signInAnonymously(auth: FirebaseAuth): Boolean =
+        suspendCancellableCoroutine { cont ->
+            auth.signInAnonymously().addOnCompleteListener { task ->
+                if (!task.isSuccessful) Log.w(TAG, "Anonymous sign-in failed: ${task.exception?.message}")
+                else Log.i(TAG, "Signed in anonymously for scene description")
+                if (cont.isActive) cont.resume(task.isSuccessful)
+            }
+        }
 
     /** Scales to at most [SceneReply.UPLOAD_MAX_PX] on the long side and JPEG-encodes. */
     private fun encode(frame: Bitmap): String {
