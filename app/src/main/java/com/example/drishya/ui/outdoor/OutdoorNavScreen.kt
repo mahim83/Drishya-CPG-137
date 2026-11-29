@@ -57,7 +57,14 @@ import com.example.drishya.navigation.Geo
 import com.example.drishya.navigation.GuidancePhraser
 import com.example.drishya.navigation.PlaceSearchProvider
 import com.example.drishya.navigation.RouteGeometry
+import com.google.android.gms.maps.CameraUpdateFactory
+import com.google.android.gms.maps.model.BitmapDescriptorFactory
 import com.google.android.gms.maps.model.CameraPosition
+import com.google.android.gms.maps.model.LatLngBounds
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.geometry.Offset as UiOffset
+import com.google.maps.android.compose.Circle
+import kotlinx.coroutines.launch
 import com.google.android.gms.maps.model.LatLng
 import com.google.maps.android.compose.CameraPositionState
 import com.google.maps.android.compose.CameraMoveStartedReason
@@ -167,20 +174,45 @@ fun OutdoorNavScreen(
         }
     }
 
-    fun centreOnUser() {
+    val scope = rememberCoroutineScope()
+
+    /**
+     * Glides the camera to the walker, Google-Maps style: heading-up and tilted while
+     * navigating, zoomed by how close the next turn is. Animated rather than set, so the
+     * map moves smoothly between fixes instead of jumping every second.
+     */
+    suspend fun centreOnUser() {
         if (!hasFix) return
-        cameraPositionState.position = CameraPosition.Builder()
+        val target = CameraPosition.Builder()
             .target(LatLng(lat, lng))
-            .zoom(NAV_ZOOM)
+            .zoom(NavCamera.zoomFor(navigating, maneuverDistance.takeIf { maneuver.isNotBlank() }))
             // Turn the map so "up" is the way they're walking — the same thing Google Maps
             // does in navigation mode, and the reason a route ahead reads as ahead rather
             // than as an arbitrary direction on a north-up map.
             .bearing(if (navigating) headingDeg ?: 0f else 0f)
             .tilt(if (navigating) NAV_TILT else 0f)
             .build()
+        try {
+            cameraPositionState.animate(CameraUpdateFactory.newCameraPosition(target), CAMERA_GLIDE_MS)
+        } catch (e: Exception) {
+            // Animation cancelled by a newer fix or a user gesture — both are fine.
+        }
     }
 
-    LaunchedEffect(lat, lng, navigating, headingDeg, following) {
+    /** The whole route on screen at once — Google Maps' "overview". */
+    suspend fun showOverview() {
+        if (routePath.size < 2) return
+        val bounds = LatLngBounds.builder().apply {
+            routePath.forEach { include(LatLng(it.first, it.second)) }
+            if (hasFix) include(LatLng(lat, lng))
+        }.build()
+        try {
+            cameraPositionState.animate(CameraUpdateFactory.newLatLngBounds(bounds, OVERVIEW_PADDING_PX), 700)
+        } catch (e: Exception) {
+        }
+    }
+
+    LaunchedEffect(lat, lng, navigating, headingDeg, following, maneuverDistance) {
         if (following) centreOnUser()
     }
 
@@ -231,7 +263,8 @@ fun OutdoorNavScreen(
                 // HALO. A bare marker asserts a position the phone does not actually know
                 // to that precision, which is a bad thing to imply to someone deciding
                 // where to step.
-                isMyLocationEnabled = hasLocationPermission
+                // While navigating, our own heading arrow replaces the plain dot (below).
+                isMyLocationEnabled = hasLocationPermission && !navigating
             ),
             uiSettings = MapUiSettings(
                 zoomControlsEnabled = false,
@@ -263,10 +296,41 @@ fun OutdoorNavScreen(
                         width = 14f
                     )
                 }
+                // A darker outline under the route line, so it stands off the street map.
                 Polyline(
                     points = ahead.map { LatLng(it.lat, it.lng) },
-                    color = ACCENT,
+                    color = ROUTE_OUTLINE,
+                    width = 24f
+                )
+                Polyline(
+                    points = ahead.map { LatLng(it.lat, it.lng) },
+                    color = ROUTE_BLUE,
                     width = 16f
+                )
+            }
+
+            // ── Navigation puck ──
+            // Blue arrow pointing the way the walker faces, inside a halo the size of the
+            // GPS uncertainty — as honest about position as the platform's own dot.
+            if (navigating && hasFix) {
+                val here = LatLng(lat, lng)
+                if (accuracy > 0f) {
+                    Circle(
+                        center = here,
+                        radius = accuracy.toDouble(),
+                        fillColor = ROUTE_BLUE.copy(alpha = 0.12f),
+                        strokeColor = ROUTE_BLUE.copy(alpha = 0.35f),
+                        strokeWidth = 2f
+                    )
+                }
+                val puck = remember { BitmapDescriptorFactory.fromBitmap(NavCamera.puckBitmap(PUCK_PX)) }
+                Marker(
+                    state = MarkerState(position = here),
+                    icon = puck,
+                    rotation = headingDeg ?: 0f,
+                    flat = true,
+                    anchor = UiOffset(0.5f, 0.5f),
+                    zIndex = 2f
                 )
             }
         }
@@ -349,12 +413,30 @@ fun OutdoorNavScreen(
             }
         }
 
+        // ── Overview ──
+        if (navigating && routePath.size >= 2) {
+            Button(
+                onClick = {
+                    following = false
+                    scope.launch { showOverview() }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, bottom = RECENTRE_BOTTOM_INSET)
+                    .height(56.dp)
+                    .semantics { contentDescription = "Show the whole route" },
+                colors = ButtonDefaults.buttonColors(containerColor = Color.White)
+            ) {
+                Text("Overview", color = TEXT_PRIMARY, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
         // ── Re-centre ──
         // Only offered when the camera has actually drifted off the user; a button that is
         // always there but usually does nothing trains people to ignore it.
         if (hasFix && !following) {
             Button(
-                onClick = { following = true; centreOnUser() },
+                onClick = { following = true; scope.launch { centreOnUser() } },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 16.dp, bottom = RECENTRE_BOTTOM_INSET)
@@ -588,6 +670,11 @@ private fun formatDistance(metres: Float): String =
     if (metres >= 1000f) "%.1f km".format(metres / 1000f) else "${metres.roundToInt()} m"
 
 private val ACCENT = Color(0xFF4F46E5)
+private val ROUTE_BLUE = Color(0xFF1A73E8)
+private val ROUTE_OUTLINE = Color(0xFF0B4FB3)
+private const val CAMERA_GLIDE_MS = 900
+private const val OVERVIEW_PADDING_PX = 160
+private const val PUCK_PX = 96
 private val TEXT_PRIMARY = Color(0xFF0F172A)
 private val TEXT_SECONDARY = Color(0xFF64748B)
 private val BANNER_GREEN = Color(0xFF0B6E4F)
