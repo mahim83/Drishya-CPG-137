@@ -310,6 +310,36 @@ class IntentClassifierTest {
     }
 
     @Test
+    fun `asking about the scene asks for a full description`() {
+        for (phrase in listOf(
+            "what scene is in front of me",
+            "what's the scene in front of me",
+            "describe the scene",
+            "describe my surroundings",
+            "describe what's around me",
+            "what do you see",
+            "what can you see",
+            "what am I looking at"
+        )) {
+            assertEquals(phrase, "DESCRIBE_SCENE", classify(phrase))
+        }
+    }
+
+    @Test
+    fun `scene questions do not swallow the neighbouring commands`() {
+        // Nearby PLACES, faces and the quick object check keep their own meaning.
+        assertEquals("NEARBY", classify("what's around me"))
+        assertEquals("WHO_IS_THERE", classify("who is in front of me"))
+        assertEquals("WHAT_IS_IN_FRONT", classify("what is in front of me"))
+        assertEquals("READ_TEXT", classify("read the sign"))
+    }
+
+    @Test
+    fun `describing the scene is a command, never a destination`() {
+        assertTrue(IntentClassifier.COMMAND_TOKENS.contains("DESCRIBE_SCENE"))
+    }
+
+    @Test
     fun `rooms are matched before the broad exit words`() {
         // "route to washroom" used to match EXIT, because "route" contains "out".
         assertEquals("WASHROOM", classify("route to washroom"))

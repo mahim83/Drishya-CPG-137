@@ -107,20 +107,80 @@ Additionally, each landmark node may include an "aliases" array of common spoken
  * the default-deny rule in firestore.rules, so clients can neither read nor reset it.
  */
 async function consumeIngestQuota(uid) {
+  await consumeDailyQuota("ingest_quota", uid, DAILY_INGEST_LIMIT, "floor-plan");
+}
+
+/** One call against [uid]'s per-UTC-day allowance in [collection], atomically. */
+async function consumeDailyQuota(collection, uid, limit, what) {
   const today = new Date().toISOString().slice(0, 10); // UTC yyyy-mm-dd
-  const ref = db.collection("ingest_quota").doc(uid);
+  const ref = db.collection(collection).doc(uid);
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     const data = snap.exists ? snap.data() : {};
     const count = data.day === today ? data.count || 0 : 0;
-    if (count >= DAILY_INGEST_LIMIT) {
+    if (count >= limit) {
       throw new HttpsError(
         "resource-exhausted",
-        `Daily floor-plan limit (${DAILY_INGEST_LIMIT}) reached. Try again tomorrow.`
+        `Daily ${what} limit (${limit}) reached. Try again tomorrow.`
       );
     }
     tx.set(ref, { day: today, count: count + 1, updatedAt: FieldValue.serverTimestamp() });
   });
+}
+
+/** Validates the common { imageBase64, mimeType } payload; returns the pair. */
+function readImage(data) {
+  const imageBase64 = String(data?.imageBase64 ?? "");
+  const mimeType = String(data?.mimeType ?? "image/jpeg");
+  if (!imageBase64) {
+    throw new HttpsError("invalid-argument", "No image was sent.");
+  }
+  if (imageBase64.length > MAX_IMAGE_BASE64_CHARS) {
+    throw new HttpsError("invalid-argument", "Image is too large.");
+  }
+  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+    throw new HttpsError("invalid-argument", `Unsupported image type ${mimeType}.`);
+  }
+  return { imageBase64, mimeType };
+}
+
+/**
+ * Sends one chat-completions request to OpenAI and returns the message text, mapping
+ * failures to the HttpsError codes the app understands.
+ */
+async function callOpenAi(body, timeoutMs) {
+  let response;
+  try {
+    response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${OPENAI_API_KEY.value()}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    console.warn("OpenAI request failed", e?.message);
+    throw new HttpsError("unavailable", "The AI service did not respond.");
+  }
+  // 429 covers both OpenAI rate limits and billing/quota exhaustion — the same "wait and
+  // retry" situation for the user.
+  if (response.status === 429) {
+    throw new HttpsError("resource-exhausted", "AI rate limit or quota reached.");
+  }
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).slice(0, 300);
+    console.warn(`OpenAI HTTP ${response.status}: ${detail}`);
+    if (response.status >= 500) {
+      throw new HttpsError("unavailable", `AI service error (HTTP ${response.status}).`);
+    }
+    // 4xx here means OUR request or key is wrong — never the caller's fault, so don't echo
+    // OpenAI's error text (it can mention the key's org) back to the app.
+    throw new HttpsError("internal", `AI request rejected (HTTP ${response.status}).`);
+  }
+  const json = await response.json().catch(() => null);
+  return json?.choices?.[0]?.message?.content ?? "";
 }
 
 /**
@@ -151,17 +211,7 @@ exports.ingestFloorPlan = onCall(
       throw new HttpsError("unauthenticated", "Sign in to read a floor plan.");
     }
 
-    const imageBase64 = String(request.data?.imageBase64 ?? "");
-    const mimeType = String(request.data?.mimeType ?? "image/jpeg");
-    if (!imageBase64) {
-      throw new HttpsError("invalid-argument", "No image was sent.");
-    }
-    if (imageBase64.length > MAX_IMAGE_BASE64_CHARS) {
-      throw new HttpsError("invalid-argument", "Image is too large.");
-    }
-    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-      throw new HttpsError("invalid-argument", `Unsupported image type ${mimeType}.`);
-    }
+    const { imageBase64, mimeType } = readImage(request.data);
 
     await consumeIngestQuota(uid);
 
@@ -182,40 +232,77 @@ exports.ingestFloorPlan = onCall(
       max_tokens: MAX_COMPLETION_TOKENS,
     };
 
-    let response;
-    try {
-      response = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${OPENAI_API_KEY.value()}`,
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(100_000),
-      });
-    } catch (e) {
-      console.warn("OpenAI request failed", e?.message);
-      throw new HttpsError("unavailable", "The AI service did not respond.");
-    }
-
-    // 429 covers both OpenAI rate limits and billing/quota exhaustion — the same "wait and
-    // retry" situation for the user.
-    if (response.status === 429) {
-      throw new HttpsError("resource-exhausted", "AI rate limit or quota reached.");
-    }
-    if (!response.ok) {
-      const detail = (await response.text().catch(() => "")).slice(0, 300);
-      console.warn(`OpenAI HTTP ${response.status}: ${detail}`);
-      if (response.status >= 500) {
-        throw new HttpsError("unavailable", `AI service error (HTTP ${response.status}).`);
-      }
-      // 4xx here means OUR request or key is wrong — never the caller's fault, so don't echo
-      // OpenAI's error text (it can mention the key's org) back to the app.
-      throw new HttpsError("internal", `AI request rejected (HTTP ${response.status}).`);
-    }
-
-    const json = await response.json().catch(() => null);
-    const content = json?.choices?.[0]?.message?.content ?? "";
+    const content = await callOpenAi(body, 100_000);
     return { content };
+  }
+);
+
+// ── Scene description ───────────────────────────────────────────────────────────────────
+
+/**
+ * Per-user ceiling on scene descriptions per UTC day. Far above real use (someone asking
+ * "what's in front of me" every few minutes all day), low enough that a leaked or scripted
+ * account can't run up the OpenAI bill.
+ */
+const DAILY_SCENE_LIMIT = 150;
+
+/**
+ * The scene prompt. Server-side for the same reason as the floor-plan one: this endpoint
+ * can only ever describe a scene for a blind user, never act as a general OpenAI proxy.
+ *
+ * The rear camera points where the user faces, so the image's left and right ARE the
+ * user's left and right.
+ */
+const SCENE_PROMPT = `You are the eyes of a blind person. They are holding their phone camera in front of them and asked what is in front of them. Describe the scene to them in 2 to 4 short spoken sentences of plain English. No lists, no markdown.
+Start with what kind of place this is (for example a busy road, an office corridor, a kitchen, a shop counter).
+Then say what is directly ahead and roughly how far (in steps or meters), then what is on their left and on their right.
+Mention people: how many, roughly where, and what they are doing. Never guess anyone's identity, age, ethnicity or other personal traits.
+Always mention anything that matters for walking safely: steps, stairs, kerbs, vehicles, open doors, poles, obstacles, wet floors, traffic signals.
+If important text is clearly readable (a shop name, a room sign, a warning), say it briefly.
+Speak directly to them: "ahead of you", "on your left". Never say "the image" or "the photo".
+If the picture is too dark or blurry to tell, say so and suggest holding the phone steady at chest height.`;
+
+/**
+ * Describes what the phone camera sees, for "what scene is in front of me".
+ *
+ * Input:  { imageBase64: string, mimeType?: "image/jpeg" | "image/png" | "image/webp" }
+ * Output: { description: string }
+ * Errors: unauthenticated · invalid-argument · resource-exhausted · unavailable · internal.
+ */
+exports.describeScene = onCall(
+  {
+    region: "us-central1",
+    cors: true,
+    secrets: [OPENAI_API_KEY],
+    timeoutSeconds: 45, // the app waits 30 s; a blind user standing still won't wait longer
+    memory: "256MiB",
+    maxInstances: 10,
+  },
+  async (request) => {
+    const uid = request.auth?.uid;
+    if (!uid) {
+      throw new HttpsError("unauthenticated", "Sign in to describe a scene.");
+    }
+    const { imageBase64, mimeType } = readImage(request.data);
+    await consumeDailyQuota("scene_quota", uid, DAILY_SCENE_LIMIT, "scene description");
+
+    const description = await callOpenAi(
+      {
+        model: VISION_MODEL,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: SCENE_PROMPT },
+              { type: "image_url", image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
+            ],
+          },
+        ],
+        temperature: 0.3,
+        max_tokens: 250, // 2-4 spoken sentences; a cap keeps replies (and the bill) short
+      },
+      35_000
+    );
+    return { description };
   }
 );

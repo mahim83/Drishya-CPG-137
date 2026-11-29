@@ -72,7 +72,7 @@ object IntentClassifier {
         "MUTE_OBJECTS", "UNMUTE_OBJECTS",
         "PAUSE_LISTENING", "RESUME_LISTENING",
         "STOP", "REPEAT", "WHO_IS_THERE", "HOW_FAR", "WHERE_AM_I",
-        "READ_TEXT", "WHAT_IS_IN_FRONT",
+        "READ_TEXT", "WHAT_IS_IN_FRONT", "DESCRIBE_SCENE",
         "NO_INPUT", "SPEECH_ERROR", "NO_WAKE_WORD", "WAKE_WORD_ONLY",
         "SUPERSEDED", "CANCELLED"
     )
@@ -371,6 +371,9 @@ object IntentClassifier {
         extractResultChoice(upper)?.let { return "$PICK_RESULT_PREFIX$it" }
 
         val exact = when {
+            // First: "describe what's around me" asks for a picture of the SCENE, and would
+            // otherwise be taken by NEARBY ("what's around") as a request for nearby places.
+            SCENE_PATTERN.containsMatchIn(upper) -> "DESCRIBE_SCENE"
             // "next option" is about the destination, so before NEXT_TURN's "what's next".
             NEXT_OPTION_PATTERN.containsMatchIn(upper) -> "NEXT_OPTION"
             NEXT_TURN_PATTERN.containsMatchIn(upper) -> "NEXT_TURN"
@@ -768,7 +771,17 @@ object IntentClassifier {
     )
 
     private val IN_FRONT_PATTERN = Regex(
-        "\\b(FRONT|AHEAD|DESCRIBE|OBSTACLE|OBJECT|DETECT|WHAT'?S THERE)\\b"
+        "\\b(FRONT|AHEAD|OBSTACLE|OBJECT|DETECT|WHAT'?S THERE)\\b"
+    )
+
+    /**
+     * A full description of what the camera sees, Seeing-AI style — not the object list.
+     * "Describe" lives here now rather than in IN_FRONT_PATTERN: someone asking to have
+     * something described wants sentences, not a label and a distance.
+     */
+    private val SCENE_PATTERN = Regex(
+        "\\b(SCENE|SURROUNDINGS?|DESCRIBE|WHAT (DO|CAN) YOU SEE|WHAT AM I (LOOKING|POINTING) AT" +
+            "|LOOK AROUND)\\b"
     )
 
     private val PAUSE_LISTEN_PATTERN =

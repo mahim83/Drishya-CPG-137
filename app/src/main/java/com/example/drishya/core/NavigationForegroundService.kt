@@ -65,6 +65,11 @@ class NavigationForegroundService : LifecycleService() {
 
     /** Cloud OCR for on-demand "read this" requests (see handleReadText). */
     private val cloudVisionOcr = com.example.drishya.vision.CloudVisionOcr()
+    private val sceneDescriber = com.example.drishya.vision.SceneDescriber()
+
+    /** A scene description is being fetched; a second ask is answered, not doubled. */
+    @Volatile
+    private var sceneInFlight = false
 
     /** Resolves spoken real-world place names to coordinates (Places/Geocoding). */
     private val placeSearchProvider = PlaceSearchProvider()
@@ -146,6 +151,9 @@ class NavigationForegroundService : LifecycleService() {
 
     /** How long a read may take before the user is told it is still working. */
     private val SLOW_READ_NOTICE_MS = 2_500L
+
+    /** A scene description takes 2–6 s; only reassure if it's on the slow end. */
+    private val SLOW_SCENE_NOTICE_MS = 5_000L
 
     /**
      * The longest the microphone will be held shut waiting for the app to stop talking.
@@ -943,6 +951,14 @@ class NavigationForegroundService : LifecycleService() {
             return
         }
 
+        // "What scene is in front of me" / "what is in front of me": a full AI description
+        // of the camera view (Seeing-AI style). Like reading, it answers when the network
+        // does; the object detector is the fallback when it can't.
+        if (classifiedToken == "DESCRIBE_SCENE" || classifiedToken == "WHAT_IS_IN_FRONT") {
+            handleDescribeScene()
+            return
+        }
+
         val response: String = when (classifiedToken) {
             "EXIT" -> {
                 // Route to the exit the MAP knows about. This previously invented a
@@ -959,12 +975,6 @@ class NavigationForegroundService : LifecycleService() {
                 } else {
                     "I don't know where the exit is on this map. Record one, or say the name of a place."
                 }
-            }
-            "WHAT_IS_IN_FRONT" -> {
-                val obstacle = visionManager.getLatestObstacle()
-                if (obstacle != null) {
-                    "%s detected, about %.1f meters ahead".format(obstacle.label, obstacle.relativeDistance)
-                } else "No obstacles detected ahead"
             }
             "WHO_IS_THERE" -> visionManager.describePeopleAhead()
             "HOW_FAR" -> {
@@ -1683,6 +1693,103 @@ class NavigationForegroundService : LifecycleService() {
                 readFrame(null)
             }
         }
+    }
+
+    /**
+     * Describes what the camera sees, in sentences, for a user who can't see it.
+     *
+     * Says "Looking." at once so the request is acknowledged, one "still looking" if the
+     * network is slow, then the description. Spoken on the READING lane: below route
+     * guidance, so a "Turn left now" due mid-description still cuts in.
+     */
+    private fun handleDescribeScene() {
+        if (sceneInFlight) {
+            answer("Still looking. One moment.")
+            return
+        }
+        if (DrishyaState.requestOcrFrame == null) {
+            VoiceLog.record(VoiceLog.Stage.ACTION, "no camera bound for scene; starting one")
+            visionManager.startCamera(this)
+        }
+        sceneInFlight = true
+        answer("Looking.")
+
+        lifecycleScope.launch {
+            delay(SLOW_SCENE_NOTICE_MS)
+            if (sceneInFlight) {
+                speakerManager.queueSpeech(
+                    "Still looking. One moment.",
+                    SpeechPriority.READING,
+                    dedupeKey = "scene_slow"
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            val frame = captureFreshFrame()
+            val reply = if (frame == null) {
+                sceneFallback(com.example.drishya.vision.SceneReply.Reason.NO_CAMERA)
+            } else {
+                try {
+                    when (val result = sceneDescriber.describe(frame)) {
+                        is com.example.drishya.vision.SceneDescriber.Result.Success -> result.description
+                        is com.example.drishya.vision.SceneDescriber.Result.Failure -> {
+                            VoiceLog.record(VoiceLog.Stage.API, "scene description failed: ${result.reason}")
+                            sceneFallback(result.reason)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("NavService", "Scene description threw: ${e.message}")
+                    sceneFallback(com.example.drishya.vision.SceneReply.Reason.FAILED)
+                } finally {
+                    if (!frame.isRecycled) frame.recycle()
+                }
+            }
+            sceneInFlight = false
+            speakerManager.cancelQueuedByKey("scene_slow")
+            firebaseManager.addLog(type = "SCENE_DESCRIPTION", description = reply.take(120))
+            answer(reply, SpeechPriority.READING)
+            goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
+        }
+    }
+
+    private fun sceneFallback(reason: com.example.drishya.vision.SceneReply.Reason): String {
+        val obstacle = visionManager.getLatestObstacle()
+        return com.example.drishya.vision.SceneReply.fallback(
+            reason,
+            nearestLabel = obstacle?.label,
+            nearestMetres = obstacle?.relativeDistance
+        )
+    }
+
+    /**
+     * One fresh, full-resolution camera frame from whoever owns the camera, or null if none
+     * arrives in time. The caller recycles it. Same capture path as "read this": wait for
+     * the camera to bind, ask its owner for a frame, and never hang past the frame timeout.
+     */
+    private suspend fun captureFreshFrame(): android.graphics.Bitmap? {
+        var waited = 0L
+        var capture = DrishyaState.requestOcrFrame
+        while (capture == null && waited < CAMERA_BIND_WAIT_MS) {
+            delay(100L)
+            waited += 100L
+            capture = DrishyaState.requestOcrFrame
+        }
+        if (capture == null) {
+            VoiceLog.record(VoiceLog.Stage.FAILURE, "camera never bound for frame capture")
+            return null
+        }
+        val result = kotlinx.coroutines.CompletableDeferred<android.graphics.Bitmap?>()
+        capture { frame ->
+            // A frame that arrives after the timeout has nobody waiting: release it.
+            if (!result.complete(frame) && frame != null && !frame.isRecycled) frame.recycle()
+        }
+        val frame = kotlinx.coroutines.withTimeoutOrNull(FRAME_WAIT_MS) { result.await() }
+        if (frame == null) {
+            result.cancel()
+            VoiceLog.record(VoiceLog.Stage.FAILURE, "no camera frame within ${FRAME_WAIT_MS}ms")
+        }
+        return frame
     }
 
     /** Runs cloud OCR on [frame], falling back to the most recent on-device reading. */
