@@ -1,25 +1,21 @@
 package com.example.drishya.mapping
 
 import android.util.Log
-import java.net.HttpURLConnection
-import java.net.URL
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.functions.FirebaseFunctions
+import com.google.firebase.functions.FirebaseFunctionsException
 import java.util.Base64
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 /**
- * Sends a floor-plan photo to OpenAI's vision model and returns the model's raw JSON map
- * description. Uses plain HttpURLConnection — same HTTP approach as the rest of the
- * codebase, no new dependencies.
+ * Sends a floor-plan photo to the `ingestFloorPlan` Cloud Function (functions/index.js),
+ * which runs it through OpenAI's vision model and returns the model's raw JSON map
+ * description.
  *
- * The image travels as a base64 `data:` URI inside an `image_url` content part, and JSON
- * is enforced at the API level via `response_format`, not just by prompt wording.
- *
- * The API key is supplied per call (entered once in the Map screen and held in app
- * preferences) — it is never hardcoded and never baked into the APK.
+ * Why a Cloud Function and not OpenAI directly: the app used to carry the OpenAI key in
+ * BuildConfig, and anything in an APK can be extracted by unzipping it. The key now lives in
+ * Google Secret Manager on the server; the function also owns the prompt and model, requires
+ * a signed-in Firebase user, and caps each account at a small number of reads per day.
  *
  * Privacy note: this is the one feature that sends data (the floor-plan photo) off the
  * device; the rest of Drishya's navigation is fully offline. Used only during setup.
@@ -27,7 +23,6 @@ import org.json.JSONObject
 class MapIngestionClient {
 
     private val TAG = "MapIngestionClient"
-    private val scope = CoroutineScope(Dispatchers.IO)
 
     sealed class Result {
         /** The model's JSON text — still needs MapSchemaTranslator + validation. */
@@ -36,147 +31,89 @@ class MapIngestionClient {
     }
 
     enum class FailureKind {
-        /** No connection / timeout — retry when online. */
+        /** No connection / timeout / AI service down — retry when online. */
         NETWORK,
-        /** Key rejected or other HTTP failure. */
+        /** Request rejected for some other reason (server misconfigured, bad image…). */
         HTTP,
-        /** Free-tier rate limit hit — wait a minute and retry. */
+        /** Rate limit, OpenAI quota, or this account's daily allowance — wait and retry. */
         QUOTA,
         /** The model returned nothing usable. */
-        EMPTY_RESPONSE
+        EMPTY_RESPONSE,
+        /** No signed-in Firebase user (or Firebase isn't set up) — the function requires one. */
+        NOT_SIGNED_IN
     }
 
     /**
-     * Uploads [imageBytes] (JPEG or PNG) and delivers the model's response on a
-     * background thread. The caller translates + validates before installing anything.
+     * Uploads [imageBytes] (JPEG or PNG) and delivers the result on the main thread (Firebase
+     * task listeners run there). The caller translates + validates before installing anything.
      */
     fun ingestFloorPlan(
-        apiKey: String,
         imageBytes: ByteArray,
         mimeType: String = "image/jpeg",
         onResult: (Result) -> Unit
     ) {
-        scope.launch {
-            val result = try {
-                request(apiKey, imageBytes, mimeType, VISION_MODEL)
-            } catch (e: Exception) {
-                Log.w(TAG, "Floor plan ingestion failed: ${e.message}")
-                Result.Failure(FailureKind.NETWORK, e.message ?: "network error")
+        val callable = try {
+            // Both getInstance calls throw if FirebaseApp never initialised (offline/mock
+            // mode, missing google-services.json). That is a "can't sign in" situation, not
+            // a crash.
+            if (FirebaseAuth.getInstance().currentUser == null) {
+                onResult(Result.Failure(FailureKind.NOT_SIGNED_IN, "not signed in"))
+                return
             }
-            onResult(result)
+            FirebaseFunctions.getInstance(FUNCTIONS_REGION)
+                .getHttpsCallable(FUNCTION_NAME)
+                .withTimeout(CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            Log.w(TAG, "Firebase unavailable for ingestion: ${e.message}")
+            onResult(Result.Failure(FailureKind.NOT_SIGNED_IN, "Firebase is not configured"))
+            return
         }
-    }
 
-    private fun request(apiKey: String, imageBytes: ByteArray, mimeType: String, model: String): Result {
-        val connection = URL(endpointFor(model)).openConnection() as HttpURLConnection
-        try {
-            connection.requestMethod = "POST"
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 60_000 // vision calls are slow; give the model time
-            connection.doOutput = true
-            connection.setRequestProperty("Content-Type", "application/json")
-            // Key goes in a header, not the URL, so it never lands in request logs.
-            connection.setRequestProperty("Authorization", "Bearer $apiKey")
-
-            val body = buildRequestBody(imageBytes, mimeType, model)
-            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-
-            val code = connection.responseCode
-            // 429 covers both OpenAI rate limits and billing/quota exhaustion — same
-            // situation from the user's point of view (wait, retry), so it must not
-            // surface as a bare HTTP error they can do nothing with.
-            if (code == 429) {
-                return Result.Failure(FailureKind.QUOTA, "rate limit or quota reached")
+        val payload = hashMapOf(
+            "imageBase64" to Base64.getEncoder().encodeToString(imageBytes),
+            "mimeType" to mimeType
+        )
+        callable.call(payload).addOnCompleteListener { task ->
+            if (!task.isSuccessful) {
+                val e = task.exception
+                Log.w(TAG, "Floor plan ingestion failed: ${e?.message}")
+                val code = (e as? FirebaseFunctionsException)?.code?.name
+                onResult(Result.Failure(failureFor(code), e?.message ?: "request failed"))
+                return@addOnCompleteListener
             }
-            if (code != 200) {
-                val detail = connection.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                Log.w(TAG, "OpenAI HTTP $code: ${detail.take(300)}")
-                return Result.Failure(FailureKind.HTTP, "HTTP $code")
-            }
-
-            val responseBody = connection.inputStream.bufferedReader().use { it.readText() }
-            val modelText = extractModelText(responseBody)
-            return if (modelText.isNullOrBlank()) {
-                Result.Failure(FailureKind.EMPTY_RESPONSE, "model returned no content")
-            } else {
-                Result.Success(modelText)
-            }
-        } finally {
-            connection.disconnect()
+            @Suppress("UNCHECKED_CAST")
+            val content = (task.result?.data as? Map<String, Any?>)?.get("content") as? String
+            onResult(
+                if (content.isNullOrBlank()) {
+                    Result.Failure(FailureKind.EMPTY_RESPONSE, "model returned no content")
+                } else {
+                    Result.Success(content)
+                }
+            )
         }
     }
 
     companion object {
+        private const val FUNCTION_NAME = "ingestFloorPlan"
+        /** Must match the region in functions/index.js (and FirebaseManager). */
+        private const val FUNCTIONS_REGION = "us-central1"
         /**
-         * Cheap, fast, vision-capable chat model — plenty for reading room labels off a
-         * floor-plan photo. Not a reasoning model, so no `reasoning_effort` param.
+         * Vision calls are slow (10–40 s is normal). The function itself allows 120 s and
+         * gives OpenAI 100 s; 90 s here means the user hears a failure rather than waiting
+         * on a hung request forever.
          */
-        private const val VISION_MODEL = "gpt-4o-mini"
-
-        /** Completion ceiling; see the token note in [buildRequestBody]. */
-        private const val MAX_COMPLETION_TOKENS = 4096
-
-        private fun endpointFor(@Suppress("UNUSED_PARAMETER") model: String) =
-            "https://api.openai.com/v1/chat/completions"
+        private const val CALL_TIMEOUT_SECONDS = 90L
 
         /**
-         * The exact ingestion prompt (per spec), extended with an aliases request so the
-         * generated map plugs straight into Drishya's voice-command matching.
+         * Maps a [FirebaseFunctionsException.Code] name (null for non-Firebase errors, e.g.
+         * no network at all) to what the user can do about it. Takes the name rather than the
+         * enum so it stays a pure JVM-testable function. Visible for tests.
          */
-        val SYSTEM_PROMPT = """
-            Analyze this indoor floor plan image. Identify the positions of all rooms based on their text labels. Create an interactive indoor navigation graph mapping walkable pathways through corridors. You must output your response strictly as a single, valid JSON object matching the following schema structure, with no markdown code blocks, no backticks, and no extra conversational text:
-            {
-              "nodes": [
-                { "id": "ROOM_NAME", "x": 0.0, "y": 0.0, "displayName": "Clean Name", "type": "landmark|junction" }
-              ],
-              "edges": [
-                { "from": "NODE_ID_1", "to": "NODE_ID_2" }
-              ]
-            }
-            Scale coordinate values smoothly relative to the image bounds (e.g., using a 0.0 to 20.0 meter scale framework).
-            COORDINATE ORIENTATION RULE: coordinates must always follow IMAGE PIXEL orientation — x increases toward the RIGHT edge of the image, and y increases toward the BOTTOM of the image. Ignore any coordinate numbers, axes, or labels printed inside the image itself; derive positions purely from where rooms appear in the picture.
-            Additionally, each landmark node may include an "aliases" array of common spoken synonyms for that room (for example ["TOILET","RESTROOM"] for a washroom). Junction nodes are corridor intersections without labels.
-        """.trimIndent()
-
-        /** Builds the chat-completions request. Visible for tests. */
-        fun buildRequestBody(
-            imageBytes: ByteArray,
-            mimeType: String,
-            model: String = VISION_MODEL
-        ): String {
-            // OpenAI takes the image as a data: URI in an image_url part, not as a separate
-            // inline_data blob the way Gemini did.
-            val encoded = Base64.getEncoder().encodeToString(imageBytes)
-            val imagePart = JSONObject()
-                .put("type", "image_url")
-                .put("image_url", JSONObject().put("url", "data:$mimeType;base64,$encoded"))
-            val textPart = JSONObject()
-                .put("type", "text")
-                .put("text", SYSTEM_PROMPT)
-            val message = JSONObject()
-                .put("role", "user")
-                .put("content", JSONArray().put(textPart).put(imagePart))
-            return JSONObject()
-                .put("model", model)
-                .put("messages", JSONArray().put(message))
-                // JSON enforced by the API, so a stray sentence can't break parsing.
-                .put("response_format", JSONObject().put("type", "json_object"))
-                .put("temperature", 0.1) // map extraction wants determinism, not creativity
-                .put("max_tokens", MAX_COMPLETION_TOKENS)
-                .toString()
-        }
-
-        /** Pulls the model's text out of the chat-completions envelope. Visible for tests. */
-        fun extractModelText(responseBody: String): String? {
-            return try {
-                JSONObject(responseBody)
-                    .getJSONArray("choices")
-                    .getJSONObject(0)
-                    .getJSONObject("message")
-                    .getString("content")
-            } catch (e: Exception) {
-                null
-            }
+        fun failureFor(codeName: String?): FailureKind = when (codeName) {
+            null, "UNAVAILABLE", "DEADLINE_EXCEEDED", "CANCELLED", "UNKNOWN" -> FailureKind.NETWORK
+            "RESOURCE_EXHAUSTED" -> FailureKind.QUOTA
+            "UNAUTHENTICATED", "PERMISSION_DENIED" -> FailureKind.NOT_SIGNED_IN
+            else -> FailureKind.HTTP
         }
     }
 }

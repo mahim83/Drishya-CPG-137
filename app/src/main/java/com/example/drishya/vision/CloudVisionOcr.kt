@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
 import com.example.drishya.BuildConfig
+import com.example.drishya.core.GoogleApiHeaders
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -31,7 +32,7 @@ class CloudVisionOcr {
 
     private val TAG = "CloudVisionOcr"
 
-    /** Same unrestricted Google key the Routes/Places clients use. */
+    /** Same Google key the Routes/Places clients use (restrictable — see GoogleApiHeaders). */
     private val apiKey: String get() = BuildConfig.MAPS_API_KEY
 
     val isAvailable: Boolean get() = apiKey.isNotBlank()
@@ -92,13 +93,16 @@ class CloudVisionOcr {
             )
         ).toString()
 
-        val connection = URL("$VISION_URL?key=$apiKey").openConnection() as HttpURLConnection
+        // Key in a header rather than ?key= so it never lands in proxy/request logs.
+        val connection = URL(VISION_URL).openConnection() as HttpURLConnection
         return try {
             connection.requestMethod = "POST"
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.setRequestProperty("X-Goog-Api-Key", apiKey)
+            GoogleApiHeaders.apply(connection) // lets the key be restricted to this app
             connection.outputStream.use { it.write(body.toByteArray()) }
 
             if (connection.responseCode != HttpURLConnection.HTTP_OK) {

@@ -2,6 +2,7 @@ package com.example.drishya.navigation
 
 import android.util.Log
 import com.example.drishya.BuildConfig
+import com.example.drishya.core.GoogleApiHeaders
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.CoroutineScope
@@ -115,6 +116,7 @@ class PlaceSearchProvider {
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
             connection.setRequestProperty("X-Goog-Api-Key", mapsKey)
+            GoogleApiHeaders.apply(connection) // lets the key be restricted to this app
             // Field mask is mandatory and bounds the per-request cost: display name and
             // location are all that navigation needs.
             connection.setRequestProperty(
@@ -218,6 +220,7 @@ class PlaceSearchProvider {
     private fun reverseGeocode(lat: Double, lng: Double): String? {
         val url = "$GEOCODE_URL?latlng=$lat,$lng&key=$mapsKey"
         val connection = URL(url).openConnection() as HttpURLConnection
+        GoogleApiHeaders.apply(connection)
         try {
             connection.connectTimeout = 8000
             connection.readTimeout = 10000
@@ -265,6 +268,7 @@ class PlaceSearchProvider {
         val encoded = java.net.URLEncoder.encode(query, "UTF-8")
         val url = "$GEOCODE_URL?address=$encoded&key=$mapsKey"
         val connection = URL(url).openConnection() as HttpURLConnection
+        GoogleApiHeaders.apply(connection)
         try {
             connection.connectTimeout = 8000
             connection.readTimeout = 10000

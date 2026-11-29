@@ -29,11 +29,14 @@ android {
         // fields — never hardcoded in source, never committed.
         // Phone OTP is Firebase Phone Auth only (Blaze plan); the previous Twilio and
         // MSG91 fallbacks are gone, so no SMS-provider credentials are needed here.
-        // Floor-plan ingestion runs on OpenAI (vision), not Groq/Gemini.
-        val openaiApiKey = localProperties.getProperty("openai.api.key") ?: ""
+        // Floor-plan ingestion runs on OpenAI (vision) via the ingestFloorPlan Cloud
+        // Function. The OpenAI key lives in Secret Manager on the server
+        // (`firebase functions:secrets:set OPENAI_API_KEY`) — it is deliberately NOT a
+        // BuildConfig field, because anything in the APK can be extracted.
+        // The Maps key does ship in the APK (Google SDKs need it client-side); lock it to
+        // this app's package + SHA-1 in Google Cloud — see GoogleApiHeaders.kt.
         val mapsApiKey = localProperties.getProperty("maps.api.key") ?: ""
 
-        buildConfigField("String", "OPENAI_API_KEY", "\"$openaiApiKey\"")
         buildConfigField("String", "MAPS_API_KEY", "\"$mapsApiKey\"")
 
         // Same key surfaced as a manifest placeholder for any Google Maps SDK component

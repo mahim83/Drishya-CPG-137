@@ -1,6 +1,7 @@
 # Copy to local.properties (git-ignored) and fill in your own values.
 sdk.dir=C\:\Users\YOU\AppData\Local\Android\Sdk
 maps.api.key=YOUR_GOOGLE_MAPS_KEY
-gemini.api.key=YOUR_GEMINI_KEY
-groq.api.key=YOUR_GROQ_KEY
-openai.api.key=YOUR_OPENAI_KEY
+
+# The OpenAI key is NOT set here any more. Floor-plan ingestion runs through the
+# ingestFloorPlan Cloud Function, which reads the key from Secret Manager:
+#   firebase functions:secrets:set OPENAI_API_KEY

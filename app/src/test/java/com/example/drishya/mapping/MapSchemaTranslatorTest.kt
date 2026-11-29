@@ -153,13 +153,16 @@ class MapSchemaTranslatorTest {
     }
 
     @Test
-    fun `extracts model text from the groq chat-completions envelope`() {
-        val envelope = JSONObject()
-            .put("choices", org.json.JSONArray().put(
-                JSONObject().put("message", JSONObject().put("content", "{\"nodes\":[]}"))
-            )).toString()
-        assertEquals("{\"nodes\":[]}", MapIngestionClient.extractModelText(envelope))
-        assertNull(MapIngestionClient.extractModelText("{\"error\":{}}"))
-        assertNull(MapIngestionClient.extractModelText("not json"))
+    fun `maps cloud function error codes to something the user can act on`() {
+        val kind = MapIngestionClient.Companion::failureFor
+        // No Firebase code at all = the request never reached the server.
+        assertEquals(MapIngestionClient.FailureKind.NETWORK, kind(null))
+        assertEquals(MapIngestionClient.FailureKind.NETWORK, kind("UNAVAILABLE"))
+        assertEquals(MapIngestionClient.FailureKind.NETWORK, kind("DEADLINE_EXCEEDED"))
+        // Daily allowance and OpenAI rate limits both mean "wait, then retry".
+        assertEquals(MapIngestionClient.FailureKind.QUOTA, kind("RESOURCE_EXHAUSTED"))
+        assertEquals(MapIngestionClient.FailureKind.NOT_SIGNED_IN, kind("UNAUTHENTICATED"))
+        assertEquals(MapIngestionClient.FailureKind.HTTP, kind("INTERNAL"))
+        assertEquals(MapIngestionClient.FailureKind.HTTP, kind("INVALID_ARGUMENT"))
     }
 }

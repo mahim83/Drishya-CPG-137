@@ -43,7 +43,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -70,7 +69,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
-import com.example.drishya.BuildConfig
 import com.example.drishya.core.DrishyaState
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -99,8 +97,9 @@ private sealed class IngestState {
 /**
  * "AI Floor Plan Studio": a sighted assistant photographs a floor plan, OpenAI's vision model turns it
  * into a navigation graph, and — after strict validation — it joins the map library and
- * becomes the active map. The API key ships in BuildConfig (from local.properties), so
- * the user is never asked for it; a manual field appears only if no key was baked in.
+ * becomes the active map. The photo goes through the `ingestFloorPlan` Cloud Function,
+ * which holds the OpenAI key server-side — so the only requirement here is a signed-in
+ * Firebase account, and no key ever ships in the APK.
  * Every outcome is spoken via [onSpeak]; [onMapInstalled] restarts navigation so the
  * router reloads the active map.
  */
@@ -119,10 +118,13 @@ fun RenderMapTab(
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("drishya_prefs", Context.MODE_PRIVATE) }
 
-    // Key resolution: user override in prefs (rare) → baked BuildConfig key (normal).
-    var manualKey by remember { mutableStateOf(prefs.getString(PREF_OPENAI_KEY, "") ?: "") }
-    val resolvedKey = manualKey.ifBlank { BuildConfig.OPENAI_API_KEY }
-    val keyReady = resolvedKey.isNotBlank()
+    // Ingestion runs through a Cloud Function that requires a signed-in Firebase user.
+    // Older builds kept a hand-typed OpenAI key in prefs; nothing reads it now, so wipe it
+    // rather than leave a secret lying in app storage.
+    val keyReady = remember {
+        prefs.edit().remove(LEGACY_PREF_OPENAI_KEY).apply()
+        isSignedInForCloud()
+    }
 
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -189,7 +191,7 @@ fun RenderMapTab(
     fun processMap() {
         val uri = selectedUri ?: return
         if (!keyReady) {
-            state = IngestState.Done("No AI key configured. Enter one below.", isError = true)
+            state = IngestState.Done("Sign in to use the AI floor-plan reader.", isError = true)
             return
         }
         state = IngestState.Loading
@@ -200,7 +202,7 @@ fun RenderMapTab(
                 onSpeak("Could not read the selected photo.")
                 return@launch
             }
-            MapIngestionClient().ingestFloorPlan(resolvedKey, imageBytes) { result ->
+            MapIngestionClient().ingestFloorPlan(imageBytes) { result ->
                 scope.launch {
                     when (result) {
                         is MapIngestionClient.Result.Failure -> {
@@ -208,9 +210,11 @@ fun RenderMapTab(
                                 MapIngestionClient.FailureKind.NETWORK ->
                                     "No connection to the AI service. Check the internet and try again."
                                 MapIngestionClient.FailureKind.QUOTA ->
-                                    "The free AI quota is busy. Wait a minute and try again."
+                                    "The AI is busy or today's limit is reached. Try again later."
                                 MapIngestionClient.FailureKind.HTTP ->
                                     "The AI service rejected the request (${result.detail})."
+                                MapIngestionClient.FailureKind.NOT_SIGNED_IN ->
+                                    "Sign in to use the AI floor-plan reader."
                                 MapIngestionClient.FailureKind.EMPTY_RESPONSE ->
                                     "The AI could not read this floor plan. Try a clearer photo."
                             }
@@ -289,7 +293,7 @@ fun RenderMapTab(
             title = "AI Floor Plan Studio",
             trailing = {
                 StatusChip(
-                    text = if (keyReady) "AI READY" else "NO KEY",
+                    text = if (keyReady) "AI READY" else "SIGN IN",
                     tone = if (keyReady) StatusTone.POSITIVE else StatusTone.DANGER,
                     palette = palette,
                     icon = if (keyReady) Icons.Filled.CheckCircle else Icons.Filled.Warning
@@ -333,19 +337,6 @@ fun RenderMapTab(
             }
         }
 
-        // Manual key entry: only when nothing is baked into the build.
-        if (!keyReady) {
-            OutlinedTextField(
-                value = manualKey,
-                onValueChange = {
-                    manualKey = it
-                    prefs.edit().putString(PREF_OPENAI_KEY, it.trim()).apply()
-                },
-                label = { Text("OpenAI API key (platform.openai.com)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
 
         // ── Record by walking ──
         // The other route to a map, and the only one that works in a building with no
@@ -552,7 +543,7 @@ fun RenderMapTab(
                 Text(
                     text = when {
                         state == IngestState.Loading -> "COMPILING…"
-                        !keyReady -> "AI KEY REQUIRED"
+                        !keyReady -> "SIGN IN REQUIRED"
                         selectedUri == null -> "SELECT A PHOTO FIRST"
                         else -> "PROCESS FLOOR PLAN"
                     },
@@ -733,7 +724,15 @@ fun RenderMapTab(
     }
 }
 
-private const val PREF_OPENAI_KEY = "openai_api_key"
+/** Where older builds stored a hand-typed OpenAI key; cleared on sight (see RenderMapTab). */
+private const val LEGACY_PREF_OPENAI_KEY = "openai_api_key"
+
+/** True when a Firebase user is signed in. False (never a crash) if Firebase isn't set up. */
+private fun isSignedInForCloud(): Boolean = try {
+    com.google.firebase.auth.FirebaseAuth.getInstance().currentUser != null
+} catch (e: Exception) {
+    false
+}
 
 /** Display name for the map bundled in assets — shown wherever the active map is named. */
 private const val BUNDLED_MAP_NAME = "Built-in demo map"

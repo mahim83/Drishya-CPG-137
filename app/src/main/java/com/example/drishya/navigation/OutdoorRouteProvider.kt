@@ -2,6 +2,7 @@ package com.example.drishya.navigation
 
 import android.util.Log
 import com.example.drishya.BuildConfig
+import com.example.drishya.core.GoogleApiHeaders
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -123,6 +124,7 @@ class OutdoorRouteProvider {
             connection.setRequestProperty("Content-Type", "application/json")
             // Key travels in a header, never in the URL, so it can't leak via request logs.
             connection.setRequestProperty("X-Goog-Api-Key", mapsKey)
+            GoogleApiHeaders.apply(connection) // lets the key be restricted to this app
             connection.setRequestProperty(
                 "X-Goog-FieldMask",
                 "routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation," +

@@ -1,9 +1,14 @@
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { defineSecret } = require("firebase-functions/params");
 const { initializeApp } = require("firebase-admin/app");
-const { getFirestore } = require("firebase-admin/firestore");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 
 initializeApp();
 const db = getFirestore();
+
+// Set once with:  firebase functions:secrets:set OPENAI_API_KEY
+// Lives in Google Secret Manager — never in the APK, never in git.
+const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 
 /**
  * Answers "is this email or phone already registered?" during signup.
@@ -54,5 +59,163 @@ exports.accountExists = onCall(
 
     // Booleans only. No document contents ever cross this boundary.
     return { emailTaken, phoneTaken, exists: emailTaken || phoneTaken };
+  }
+);
+
+// ── Floor-plan ingestion ────────────────────────────────────────────────────────────────
+
+/**
+ * Cheap, fast, vision-capable chat model — plenty for reading room labels off a
+ * floor-plan photo. Not a reasoning model, so no `reasoning_effort` param.
+ */
+const VISION_MODEL = "gpt-4o-mini";
+/** Completion ceiling — a large building's graph is a few thousand tokens of JSON. */
+const MAX_COMPLETION_TOKENS = 4096;
+/**
+ * Per-user ceiling on ingestions per UTC day. Mapping a building is a one-off setup task
+ * (a handful of attempts at most); this exists only so a leaked or scripted account can't
+ * run up the OpenAI bill.
+ */
+const DAILY_INGEST_LIMIT = 20;
+/** ~6 MB of base64 ≈ 4.5 MB image. The app sends a ≤1600px JPEG, usually well under 1 MB. */
+const MAX_IMAGE_BASE64_CHARS = 6 * 1024 * 1024;
+const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+/**
+ * The exact ingestion prompt, extended with an aliases request so the generated map plugs
+ * straight into Drishya's voice-command matching.
+ *
+ * It lives HERE rather than in the app so this endpoint can only ever do one thing — read a
+ * floor plan — and can't be repurposed as a free general-purpose OpenAI proxy.
+ */
+const FLOOR_PLAN_PROMPT = `Analyze this indoor floor plan image. Identify the positions of all rooms based on their text labels. Create an interactive indoor navigation graph mapping walkable pathways through corridors. You must output your response strictly as a single, valid JSON object matching the following schema structure, with no markdown code blocks, no backticks, and no extra conversational text:
+{
+  "nodes": [
+    { "id": "ROOM_NAME", "x": 0.0, "y": 0.0, "displayName": "Clean Name", "type": "landmark|junction" }
+  ],
+  "edges": [
+    { "from": "NODE_ID_1", "to": "NODE_ID_2" }
+  ]
+}
+Scale coordinate values smoothly relative to the image bounds (e.g., using a 0.0 to 20.0 meter scale framework).
+COORDINATE ORIENTATION RULE: coordinates must always follow IMAGE PIXEL orientation — x increases toward the RIGHT edge of the image, and y increases toward the BOTTOM of the image. Ignore any coordinate numbers, axes, or labels printed inside the image itself; derive positions purely from where rooms appear in the picture.
+Additionally, each landmark node may include an "aliases" array of common spoken synonyms for that room (for example ["TOILET","RESTROOM"] for a washroom). Junction nodes are corridor intersections without labels.`;
+
+/**
+ * Counts one ingestion against the caller's daily allowance, atomically.
+ * Throws resource-exhausted once the allowance is spent. The quota collection is covered by
+ * the default-deny rule in firestore.rules, so clients can neither read nor reset it.
+ */
+async function consumeIngestQuota(uid) {
+  const today = new Date().toISOString().slice(0, 10); // UTC yyyy-mm-dd
+  const ref = db.collection("ingest_quota").doc(uid);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.exists ? snap.data() : {};
+    const count = data.day === today ? data.count || 0 : 0;
+    if (count >= DAILY_INGEST_LIMIT) {
+      throw new HttpsError(
+        "resource-exhausted",
+        `Daily floor-plan limit (${DAILY_INGEST_LIMIT}) reached. Try again tomorrow.`
+      );
+    }
+    tx.set(ref, { day: today, count: count + 1, updatedAt: FieldValue.serverTimestamp() });
+  });
+}
+
+/**
+ * Turns a floor-plan photo into the model's raw JSON map description.
+ *
+ * This replaces the app calling OpenAI directly with a key baked into the APK — anyone can
+ * unzip an APK and lift a BuildConfig string. Here the key stays in Secret Manager, the
+ * caller must be signed in, and each account gets a small daily allowance.
+ *
+ * Input:  { imageBase64: string, mimeType?: "image/jpeg" | "image/png" | "image/webp" }
+ * Output: { content: string }  — the model's JSON text; the app still translates and
+ *                                validates it (MapSchemaTranslator) before installing.
+ * Errors: unauthenticated · invalid-argument · resource-exhausted (our daily cap, or
+ *         OpenAI rate limit/billing) · unavailable (OpenAI down or timed out) · internal.
+ */
+exports.ingestFloorPlan = onCall(
+  {
+    region: "us-central1",
+    cors: true,
+    secrets: [OPENAI_API_KEY],
+    timeoutSeconds: 120, // vision calls are slow; the app waits 90 s
+    memory: "512MiB",
+    maxInstances: 5, // hard ceiling on concurrent spend
+  },
+  async (request) => {
+    const uid = request.auth?.uid;
+    if (!uid) {
+      throw new HttpsError("unauthenticated", "Sign in to read a floor plan.");
+    }
+
+    const imageBase64 = String(request.data?.imageBase64 ?? "");
+    const mimeType = String(request.data?.mimeType ?? "image/jpeg");
+    if (!imageBase64) {
+      throw new HttpsError("invalid-argument", "No image was sent.");
+    }
+    if (imageBase64.length > MAX_IMAGE_BASE64_CHARS) {
+      throw new HttpsError("invalid-argument", "Image is too large.");
+    }
+    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+      throw new HttpsError("invalid-argument", `Unsupported image type ${mimeType}.`);
+    }
+
+    await consumeIngestQuota(uid);
+
+    const body = {
+      model: VISION_MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: FLOOR_PLAN_PROMPT },
+            { type: "image_url", image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
+          ],
+        },
+      ],
+      // JSON enforced by the API, so a stray sentence can't break parsing.
+      response_format: { type: "json_object" },
+      temperature: 0.1, // map extraction wants determinism, not creativity
+      max_tokens: MAX_COMPLETION_TOKENS,
+    };
+
+    let response;
+    try {
+      response = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${OPENAI_API_KEY.value()}`,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(100_000),
+      });
+    } catch (e) {
+      console.warn("OpenAI request failed", e?.message);
+      throw new HttpsError("unavailable", "The AI service did not respond.");
+    }
+
+    // 429 covers both OpenAI rate limits and billing/quota exhaustion — the same "wait and
+    // retry" situation for the user.
+    if (response.status === 429) {
+      throw new HttpsError("resource-exhausted", "AI rate limit or quota reached.");
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).slice(0, 300);
+      console.warn(`OpenAI HTTP ${response.status}: ${detail}`);
+      if (response.status >= 500) {
+        throw new HttpsError("unavailable", `AI service error (HTTP ${response.status}).`);
+      }
+      // 4xx here means OUR request or key is wrong — never the caller's fault, so don't echo
+      // OpenAI's error text (it can mention the key's org) back to the app.
+      throw new HttpsError("internal", `AI request rejected (HTTP ${response.status}).`);
+    }
+
+    const json = await response.json().catch(() => null);
+    const content = json?.choices?.[0]?.message?.content ?? "";
+    return { content };
   }
 );
