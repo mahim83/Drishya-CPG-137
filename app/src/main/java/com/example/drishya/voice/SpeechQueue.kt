@@ -203,6 +203,17 @@ class SpeechQueue(private val maxSize: Int = MAX_SIZE) {
 
     companion object {
         /**
+         * Whether [incoming] may cut off what is [playing] right now.
+         *
+         * Asking to interrupt used to cut off ANYTHING — so a turn instruction or a reply
+         * could truncate a hazard warning mid-word ("Step down ah—"). Only speech at least
+         * as important as what's playing may stop it; anything else waits its turn at the
+         * front of the queue, which is where its priority puts it anyway.
+         */
+        fun mayInterrupt(playing: SpeechPriority?, incoming: Utterance): Boolean =
+            incoming.interrupts && (playing == null || incoming.priority.rank >= playing.rank)
+
+        /**
          * A backlog longer than this is not a queue, it is a monologue. If this many
          * messages are waiting the user has stopped being able to act on them anyway.
          */

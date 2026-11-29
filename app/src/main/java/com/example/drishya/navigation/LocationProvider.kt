@@ -96,10 +96,7 @@ class LocationProvider(context: Context) {
             return
         }
 
-        // Configure request properties for outdoor navigation feedback loop
-        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L).apply {
-            setMinUpdateIntervalMillis(2000L)
-        }.build()
+        val locationRequest = buildRequest(navigationMode)
 
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(locationResult: LocationResult) {
@@ -122,6 +119,43 @@ class LocationProvider(context: Context) {
             Log.e("LocationProvider", "Security exception requesting locations: ${e.message}")
         }
     }
+
+    /** True while a walking route is being guided: fixes every second instead of every five. */
+    var navigationMode: Boolean = false
+        private set
+
+    /**
+     * Switches the fix rate. Idle, a fix every 5 s is plenty to tell indoors from outdoors
+     * and saves battery. Guiding a walk, it is not: at walking pace 5 s is 6–7 m between
+     * fixes, so the blue dot jumps and a turn call can land a stride late. Google Maps
+     * navigates at about one fix a second; so does this while a route is active.
+     *
+     * Re-requesting with the SAME callback replaces the existing request in the fused
+     * provider, so no fixes are lost or duplicated across the switch.
+     */
+    @SuppressLint("MissingPermission")
+    fun setNavigationMode(enabled: Boolean) {
+        if (enabled == navigationMode) return
+        navigationMode = enabled
+        val callback = locationCallback ?: return
+        try {
+            fusedLocationClient.requestLocationUpdates(buildRequest(enabled), callback, Looper.getMainLooper())
+            Log.d("LocationProvider", "Navigation mode ${if (enabled) "on (1 s fixes)" else "off (5 s fixes)"}")
+        } catch (e: SecurityException) {
+            Log.e("LocationProvider", "Security exception changing location rate: ${e.message}")
+        }
+    }
+
+    private fun buildRequest(navigating: Boolean): LocationRequest =
+        if (navigating) {
+            LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+                .setMinUpdateIntervalMillis(500L)
+                .build()
+        } else {
+            LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
+                .setMinUpdateIntervalMillis(2000L)
+                .build()
+        }
 
     /** Watches the GNSS constellation so callers can tell a real fix from a WiFi guess. */
     @SuppressLint("MissingPermission")

@@ -17,10 +17,11 @@ import kotlin.math.roundToInt
  * to guide the user towards their designated navigation goal (outdoor GPS) or their indoor
  * destination (closed-loop graph routing, see IndoorRouter).
  *
- * Speech goes through SpeakerManager priority classes: navigation instructions and
- * corrections are INSTRUCTION, periodic progress reports are PROGRESS — so a routine
- * update can never talk over a turn instruction. Obstacle/face announcements live in
- * announce/AnnouncerPolicy, which owns ALL proactive non-guidance speech.
+ * Outdoors, [RouteTracker] decides what to say from each GPS fix and [GuidancePhraser]
+ * words it; this class only routes those events to the right speech lane. Turn calls
+ * ("Turn left now") may cut off commentary but never a hazard warning (see
+ * SpeechQueue.mayInterrupt). Obstacle/face announcements live in announce/AnnouncerPolicy,
+ * which owns ALL proactive non-guidance speech.
  */
 class NavigationEngine(
     private val speakerManager: SpeakerManager,
@@ -33,62 +34,36 @@ class NavigationEngine(
     private val indoorRouter = IndoorRouter(context)
     private val outdoorRouteProvider = OutdoorRouteProvider()
 
-    // Real walking maneuvers for the active outdoor goal (null = none fetched → the
-    // straight-line distance announcements below are the only guidance, as before).
+    /** Follows the walker along the fetched route; null = no route (crow-flies guidance). */
     @Volatile
-    private var outdoorSteps: List<OutdoorRouteProvider.OutdoorStep>? = null
+    private var tracker: RouteTracker? = null
+
+    /** A route is wanted for the current outdoor goal and hasn't been fetched yet. */
+    private var needsRoute = false
+    /** The next fetch replaces a route the walker left (spoken differently, rate-limited). */
+    private var nextFetchIsReroute = false
+    @Volatile
+    private var routeRequestInFlight = false
+    private var routeFailures = 0
+    private var lastRerouteAtMs = 0L
+
+    /** Crow-flies fallback: what was last said and when, so it speaks on progress, not per fix. */
+    private var lastCrowFliesM = -1.0
+    private var lastCrowFliesAtMs = 0L
+
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     /** Fired when an indoor route completes, so a waiting street leg can announce itself. */
     @Volatile
     var onIndoorArrival: (() -> Unit)? = null
 
-    /** Absolute facing, so a maneuver can be described as a SIDE rather than a street
-     * name. Set by the service while outdoors; null indoors. */
+    /** Absolute facing, so the start of a route can be described as left/right/ahead.
+     * Set by the service while outdoors; null indoors. */
     @Volatile
     var outdoorHeading: OutdoorHeading? = null
 
     /**
-     * How far along a maneuver's countdown each step has got, so each stage is spoken once
-     * rather than on every GPS tick inside its radius.
-     */
-    private val maneuverStage = HashMap<Int, Int>()
-
-    /** When the outdoor lane last said anything, so silence can be broken deliberately. */
-    private var lastOutdoorSpeechMs = 0L
-
-    /** The planned path, used to notice the user has left it (see checkOffRoute). */
-    private var outdoorPath: List<OutdoorRouteProvider.RoutePoint> = emptyList()
-
-    /** The fetched route's own figures, used to scale the ETA as distance falls. */
-    private var routeTotalM = 0f
-    private var routeTotalSeconds = 0
-
-    /** Consecutive GPS fixes seen off the path; one bad fix is never enough to act on. */
-    private var offRouteFixes = 0
-    private var lastRerouteAtMs = 0L
-    private var rerouteInFlight = false
-
-    @Volatile
-    private var outdoorStepIndex = 0
-
-    // ── Maneuver countdown ranges ──
-    // Three stages a walker can actually use: far enough to prepare, near enough to still
-    // matter, and the cue to turn. Tuned for walking pace, not driving.
-    private val OUTDOOR_FAR_M = 100.0f
-    private val OUTDOOR_NEAR_M = 30.0f
-    private val OUTDOOR_EXECUTE_M = 12.0f
-
-    /** Countdown stages, ordered so a maneuver never repeats a stage it has passed. */
-    private val STAGE_NONE = 0
-    private val STAGE_FAR = 1
-    private val STAGE_NEAR = 2
-    private val STAGE_EXECUTE = 3
-
-    /** How long the outdoor lane may stay silent before it reassures the user. */
-    private val OUTDOOR_REASSURE_INTERVAL_MS = 30_000L
-
-    /**
-     * How long before the SAME correction may be spoken again.
+     * How long before the SAME indoor correction may be spoken again.
      *
      * Advice that CHANGES is never held back — a different turn is new information and the
      * entire point of a correction. Only the identical sentence waits, which is what turned
@@ -97,21 +72,6 @@ class NavigationEngine(
      */
     private val URGENT_REPEAT_MS = 8_000L
 
-    /** Metres off the planned path before the user is considered to have left it. GPS in
-     * a street canyon is routinely 10-20 m out, so the bar has to clear that noise. */
-    private val OFF_ROUTE_THRESHOLD_M = 30.0f
-
-    /** Consecutive off-path fixes required — one multipath spike must never reroute. */
-    private val OFF_ROUTE_CONSECUTIVE_FIXES = 2
-
-    /** Minimum gap between reroutes, so a genuinely lost user isn't buried in re-planning. */
-    private val REROUTE_COOLDOWN_MS = 12_000L
-
-    /** Metres per degree of latitude; longitude is scaled by cos(latitude). */
-    private val METRES_PER_DEGREE = 111_320.0
-
-    // Tracks the last distance announced to the user to prevent continuous audio description overload
-    private var lastAnnouncedDistance: Float = -1f
     private var lastIndoorDirections: String? = null
 
     // NOTE: obstacle alerting moved to announce/AnnouncerPolicy — detections now flow
@@ -183,17 +143,22 @@ class NavigationEngine(
     }
 
     /**
-     * Processes new GPS location coordinates. If navigation is active, checks geofencing triggers.
-     * Fallback System: If GPS coordinates are zero/missing, immediately hand execution to IndoorRouter.
+     * Processes one GPS fix.
+     *
+     * Outdoors with a fetched route, [RouteTracker] decides what the walker needs to hear and
+     * [GuidancePhraser] words it. Without a route (offline, routing failed) the honest
+     * fallback is where the destination lies as the crow flies. A goal without coordinates
+     * is a room on the indoor graph and goes to the indoor router.
      */
-    fun processLocationUpdate(latitude: Double, longitude: Double) {
+    fun processLocationUpdate(
+        latitude: Double,
+        longitude: Double,
+        accuracyM: Float = DEFAULT_ACCURACY_M,
+        timeMs: Long = System.currentTimeMillis()
+    ) {
         if (!DrishyaState.isNavigating) {
-            lastAnnouncedDistance = -1f
+            lastCrowFliesM = -1.0
             return
-        }
-
-        if (System.currentTimeMillis() < emergencySuppressionEndTime) {
-            return // Suppress metric updates during an emergency warning
         }
 
         // Which engine guides is decided by the DESTINATION, not by where the user is: a
@@ -204,447 +169,209 @@ class NavigationEngine(
         val destLat = DrishyaState.destinationLatitude
         val destLng = DrishyaState.destinationLongitude
         if (latitude == 0.0 || longitude == 0.0 || (destLat == 0.0 && destLng == 0.0)) {
+            if (System.currentTimeMillis() < emergencySuppressionEndTime) return
             handleIndoorNavigation()
             return
         }
 
-        // Calculate distance using Android's built-in Geodetic WGS84 ellipsoid model
-        val results = FloatArray(1)
-        try {
-            Location.distanceBetween(latitude, longitude, destLat, destLng, results)
-        } catch (e: IllegalArgumentException) {
-            Log.e(TAG, "Invalid coordinates passed to distance calculation: ${e.message}")
+        // A route that could not be fetched yet (no fix when the goal was set, offline, or
+        // a reroute waiting out its cooldown) is retried from here, on real movement.
+        tryFetchRoute()
+
+        val t = tracker
+        if (t == null) {
+            if (!routeRequestInFlight) crowFliesGuidance(latitude, longitude)
             return
         }
 
-        val distance = results[0]
-        Log.d(TAG, "Current distance to ${DrishyaState.activeGoal}: ${distance}m")
+        // Every fix goes to the tracker, even during a hazard warning — skipping fixes is
+        // how turns used to be missed. What it says queues behind the warning instead
+        // (SpeechQueue.mayInterrupt never lets a turn cut off a hazard).
+        val events = t.update(RouteTracker.Fix(latitude, longitude, accuracyM, timeMs))
+        publishProgress(t)
+        for (event in events) deliver(event)
+    }
 
-        // Real footpath maneuvers (when a route was fetched) fire as their trigger
-        // points are reached; the straight-line milestones below stay as the fallback
-        // rhythm and overall-progress signal.
-        announceOutdoorManeuvers(latitude, longitude)
-
-        // Count the route DOWN as they walk it. Without this the distance and ETA stayed
-        // at whatever the route was when it was fetched, for the entire journey.
-        updateRouteProgress(latitude, longitude)
-
-        // Walked off the planned footpath? Re-plan from the real position.
-        checkOffRoute(latitude, longitude)
-
-        // Arrival detection: 5-meter radius
-        if (distance <= 5.0f) {
-            val destinationName = DrishyaState.activeGoal
-            speakerManager.speak(
-                "You've arrived at $destinationName. Look around you for the entrance.",
-                SpeechPriority.NAVIGATION
-            )
-            DrishyaState.setNavigationGoal("NONE")
-            lastAnnouncedDistance = -1f
-            clearOutdoorRoute()
-            lastRerouteAtMs = 0L // journey over; the next one starts with a clean cooldown
-            indoorRouter.resetPosition()
-        } else if (outdoorSteps != null) {
-            // A real route is guiding: its countdown and reassurance own the voice. The
-            // straight-line milestone below would talk over them with a DIFFERENT number
-            // — crow-flies distance, not route distance — which is how the same walk ended
-            // up being narrated twice with two disagreeing figures.
-            speakOutdoorReassurance(latitude, longitude)
-        } else {
-            // No route (offline, or routing failed): fall back to crow-flies milestones,
-            // which is all that can honestly be offered.
-            if (lastAnnouncedDistance < 0f || lastAnnouncedDistance - distance >= 25.0f) {
-                speakerManager.speak(
-                    "${roundedDistancePhrase(distance)} to ${DrishyaState.activeGoal}, in a straight line.",
-                    SpeechPriority.AMBIENT
+    /** Speaks one guidance event on the lane its urgency calls for, then acts on it. */
+    private fun deliver(event: GuidanceEvent) {
+        val text = GuidancePhraser.say(event, destinationName())
+        when (event) {
+            // Due right now: may cut off commentary (never a hazard), and is worthless late.
+            is GuidanceEvent.Execute, GuidanceEvent.WrongDirection ->
+                speakerManager.interruptAndSpeak(text, SpeechPriority.NAVIGATION, ttlMs = EXECUTE_TTL_MS)
+            // Reassurance is the one cue that may simply be dropped if something else talks.
+            is GuidanceEvent.OnTrack ->
+                speakerManager.queueSpeech(
+                    text, SpeechPriority.NAVIGATION, ttlMs = REASSURE_TTL_MS, dedupeKey = "nav-on-track"
                 )
-                lastAnnouncedDistance = distance
+            else -> speakerManager.speak(text, SpeechPriority.NAVIGATION)
+        }
+        DrishyaState.updateInstruction(text)
+        lastNavSpeechTimeMs = System.currentTimeMillis()
+
+        when (event) {
+            is GuidanceEvent.Arrived -> finishOutdoorJourney()
+            is GuidanceEvent.OffRoute -> {
+                needsRoute = true
+                nextFetchIsReroute = true
+                tryFetchRoute()
             }
+            else -> Unit
         }
     }
 
-    /** Requests real walking maneuvers for the active outdoor goal from the user's
-     * current fix. Skipped silently when GPS hasn't produced a position yet. */
-    private fun fetchOutdoorRoute() {
-        clearOutdoorRoute()
+    /**
+     * Fetches a route if one is wanted and nothing stops it. Reroutes are rate-limited so a
+     * footpath the map data doesn't know can't produce "finding a new route" every few
+     * seconds; a blocked reroute stays wanted and goes out once the cooldown passes.
+     */
+    private fun tryFetchRoute() {
+        if (!needsRoute || routeRequestInFlight || !DrishyaState.isNavigating) return
         val fromLat = DrishyaState.currentLatitude
         val fromLng = DrishyaState.currentLongitude
-        if (fromLat == 0.0 && fromLng == 0.0) return
-        val goalAtRequest = DrishyaState.activeGoal
-        outdoorRouteProvider.fetchWalkingRoute(
-            fromLat, fromLng,
-            DrishyaState.destinationLatitude, DrishyaState.destinationLongitude
-        ) { route ->
-            // The user may have cancelled or switched goals while the request ran.
-            if (route == null || !DrishyaState.isNavigating || DrishyaState.activeGoal != goalAtRequest) {
-                rerouteInFlight = false
-                return@fetchWalkingRoute
-            }
-            outdoorSteps = route.steps
-            outdoorPath = route.path
-            outdoorStepIndex = 0
-            maneuverStage.clear()
-            lastOutdoorSpeechMs = System.currentTimeMillis()
-            routeTotalM = route.totalDistanceM
-            routeTotalSeconds = route.durationSeconds
-            // Mirror the route for the map screen to draw.
-            DrishyaState.updateOutdoorRoute(
-                path = route.path.map { it.lat to it.lng },
-                remainingM = route.totalDistanceM,
-                etaSeconds = route.durationSeconds,
-                destination = DrishyaState.activeGoal,
-                destinationAt = DrishyaState.destinationLatitude to DrishyaState.destinationLongitude
-            )
-            offRouteFixes = 0
-            rerouteInFlight = false
-            // Speak the departure instruction right away; later maneuvers fire by radius.
-            // ── Departure ──
-            // The hardest moment of the whole walk. The user is standing still, so there
-            // is no GPS course to orient them, and "head north on Nehru Road" is useless
-            // without knowing which way north is. So the compass point is spoken FIRST,
-            // and it comes from the magnetometer — the one situation outdoors where the
-            // compass is the only source that works.
-            route.steps.firstOrNull()?.let { first ->
-                val bearing = OutdoorHeading.bearingBetween(
-                    DrishyaState.currentLatitude, DrishyaState.currentLongitude,
-                    first.lat, first.lng
-                )
-                val turn = outdoorHeading?.turnTowards(bearing)
-                val start = buildString {
-                    append("Start by heading ${OutdoorHeading.compassPoint(bearing)}")
-                    if (turn != null) append(", which is $turn")
-                    append(". ")
-                    append(first.instruction)
-                }
-                speakOutdoor(start)
-                outdoorStepIndex = 1
-            }
-        }
-    }
-
-    /**
-     * Announces maneuvers in TWO stages, which is how a pedestrian can actually use them.
-     *
-     * A single alert fired at the corner is too late to act on — a blind walker needs the
-     * warning while there is still pavement to react on, then a confirmation at the point
-     * itself. So each maneuver gets "in 30 metres, turn left" first and the plain
-     * instruction when they arrive at it.
-     *
-     * Where an absolute heading is available, the turn is also described as a SIDE relative
-     * to the way they are facing. "Turn left onto Nehru Road" assumes they can read the
-     * sign; "the turn is on your left" is actionable without sight.
-     */
-    private fun announceOutdoorManeuvers(latitude: Double, longitude: Double) {
-        val steps = outdoorSteps ?: return
-        while (outdoorStepIndex < steps.size) {
-            val step = steps[outdoorStepIndex]
-            val d = FloatArray(1)
-            try {
-                Location.distanceBetween(latitude, longitude, step.lat, step.lng, d)
-            } catch (e: IllegalArgumentException) {
-                return
-            }
-            val distance = d[0]
-
-            // Mirror the next maneuver for the map's bottom sheet, whether or not it is
-            // close enough to speak about yet.
-            if (!step.isArrival) {
-                DrishyaState.updateNextManeuver(step.instruction, distance)
-            }
-
-            val reached = maneuverStage[outdoorStepIndex] ?: STAGE_NONE
-
-            // ── The countdown ──
-            // Three stages, not one, because a pedestrian needs different things at
-            // different ranges: time to prepare, a reminder while there is still pavement
-            // to react on, and the cue to actually turn. A single alert at the corner is
-            // useless to someone who cannot see the corner coming.
-            val stage = when {
-                distance <= OUTDOOR_EXECUTE_M -> STAGE_EXECUTE
-                distance <= OUTDOOR_NEAR_M -> STAGE_NEAR
-                distance <= OUTDOOR_FAR_M -> STAGE_FAR
-                else -> STAGE_NONE
-            }
-
-            if (stage == STAGE_NONE) return
-            if (stage <= reached) {
-                // Nothing new to say about this maneuver yet; the reassurance line below
-                // is what keeps the walk from falling silent.
-                return
-            }
-            maneuverStage[outdoorStepIndex] = stage
-
-            if (!step.isArrival) {
-                val line = when (stage) {
-                    STAGE_EXECUTE -> withFacing(step, latitude, longitude)
-                    else -> "In ${roundedDistancePhrase(distance)}, ${step.instruction.lowercase()}"
-                }
-                speakOutdoor(line)
-            }
-
-            if (stage < STAGE_EXECUTE) return
-
-            // Executed: move on to the next maneuver.
-            maneuverStage.remove(outdoorStepIndex)
-            outdoorStepIndex++
-        }
-    }
-
-    /**
-     * Breaks the silence between turns.
-     *
-     * On a long straight stretch nothing above fires for minutes, and to someone who cannot
-     * see the route, silence is indistinguishable from the app having died — the field
-     * report is always "it stopped working". Google Maps solves this for sighted users with
-     * a visible blue line; without sight it has to be said out loud.
-     */
-    private fun speakOutdoorReassurance(latitude: Double, longitude: Double) {
-        if (!DrishyaState.isNavigating) return
-        val steps = outdoorSteps ?: return
-        val step = steps.getOrNull(outdoorStepIndex) ?: return
+        if (fromLat == 0.0 && fromLng == 0.0) return // no fix yet; retried on the first one
 
         val now = System.currentTimeMillis()
-        if (now - lastOutdoorSpeechMs < OUTDOOR_REASSURE_INTERVAL_MS) return
+        val isReroute = nextFetchIsReroute
+        if (isReroute && now - lastRerouteAtMs < REROUTE_COOLDOWN_MS) return
+        if (isReroute) lastRerouteAtMs = now
 
-        val d = FloatArray(1)
-        try {
-            Location.distanceBetween(latitude, longitude, step.lat, step.lng, d)
-        } catch (e: IllegalArgumentException) {
-            return
+        needsRoute = false
+        routeRequestInFlight = true
+        val goal = DrishyaState.activeGoal
+        val destination = Geo.LatLng(DrishyaState.destinationLatitude, DrishyaState.destinationLongitude)
+        outdoorRouteProvider.fetchWalkingRoute(Geo.LatLng(fromLat, fromLng), destination) { route ->
+            // Network callback thread → main, where every other piece of guidance state lives.
+            mainHandler.post { onRouteFetched(route, goal, isReroute) }
         }
-        // Close to a turn the countdown is already talking; this is only for open road.
-        if (d[0] <= OUTDOOR_FAR_M) return
-
-        val facing = outdoorHeading?.current()?.takeIf { it.trustworthy }
-            ?.let { ", heading ${OutdoorHeading.compassPoint(it.degrees)}" } ?: ""
-        speakOutdoor(
-            "Keep going for ${roundedDistancePhrase(d[0])}$facing.",
-            SpeechPriority.AMBIENT
-        )
     }
 
-    private fun speakOutdoor(text: String, klass: SpeechPriority = SpeechPriority.NAVIGATION) {
-        lastOutdoorSpeechMs = System.currentTimeMillis()
-        speakerManager.speak(text, klass)
+    private fun onRouteFetched(route: WalkingRoute?, goal: String, isReroute: Boolean) {
+        routeRequestInFlight = false
+        // The user may have cancelled or switched goals while the request ran.
+        if (!DrishyaState.isNavigating || DrishyaState.activeGoal != goal) return
+
+        if (route == null || route.path.size < 2) {
+            routeFailures++
+            tracker = null
+            lastCrowFliesM = -1.0 // speak the straight-line direction on the next fix
+            if (routeFailures == 1) {
+                speakerManager.speak(
+                    "I couldn't get walking directions. I'll point you toward ${destinationName()} instead.",
+                    SpeechPriority.NAVIGATION
+                )
+            }
+            // Keep trying in the background — connectivity on a street comes and goes —
+            // with the reroute cooldown as the back-off.
+            needsRoute = true
+            nextFetchIsReroute = true
+            lastRerouteAtMs = System.currentTimeMillis()
+            return
+        }
+
+        val t = RouteTracker(route)
+        tracker = t
+        routeFailures = 0
+        val total = route.totalDistanceM.takeIf { it > 0.0 } ?: RouteGeometry(route.path).lengthM
+        DrishyaState.updateOutdoorRoute(
+            path = route.path.map { it.lat to it.lng },
+            remainingM = total.toFloat(),
+            etaSeconds = route.durationSeconds,
+            destination = DrishyaState.activeGoal,
+            destinationAt = route.destination.lat to route.destination.lng
+        )
+        publishProgress(t)
+
+        // ── Setting off ──
+        // The hardest moment of the walk: the user is standing still, so there is no GPS
+        // course to orient them. The compass (when trustworthy) turns "head north" into
+        // "turn to your right"; without it, they start walking and the tracker says within
+        // a few fixes if it's the wrong way.
+        val facing = outdoorHeading?.current()?.takeIf { it.trustworthy }?.degrees?.toDouble()
+        val text = GuidancePhraser.departure(
+            destinationName = destinationName(),
+            totalM = total,
+            durationS = route.durationSeconds,
+            routeBearingDeg = RouteGeometry(route.path).bearingAt(DEPARTURE_BEARING_AT_M),
+            facingDeg = facing,
+            street = route.maneuvers.firstOrNull()?.street,
+            firstTurnM = t.progress.distanceToNextM,
+            summary = !isReroute
+        )
+        speakerManager.speak(text, SpeechPriority.NAVIGATION)
+        DrishyaState.updateInstruction(text)
+        lastNavSpeechTimeMs = System.currentTimeMillis()
+    }
+
+    /** Mirrors the tracker's view for the map screen and for "how far" / "next turn". */
+    private fun publishProgress(t: RouteTracker) {
+        val p = t.progress
+        DrishyaState.updateOutdoorProgress(p.remainingM.toFloat(), p.etaSeconds, p.alongM.toFloat())
+        val next = p.nextManeuver
+        if (next != null) {
+            DrishyaState.updateNextManeuver(
+                GuidancePhraser.maneuverPhrase(next),
+                (p.distanceToNextM ?: 0.0).toFloat(),
+                next.type.name
+            )
+        } else {
+            DrishyaState.updateNextManeuver("", 0f)
+        }
+    }
+
+    /**
+     * No route: say where the destination is, relative to the walker, as they make progress
+     * toward it — every 50 m closer or every 90 s, not on every fix.
+     */
+    private fun crowFliesGuidance(latitude: Double, longitude: Double) {
+        val here = Geo.LatLng(latitude, longitude)
+        val dest = Geo.LatLng(DrishyaState.destinationLatitude, DrishyaState.destinationLongitude)
+        val distance = Geo.distanceM(here, dest)
+
+        if (distance <= CROW_ARRIVE_M) {
+            speakerManager.speak(GuidancePhraser.say(GuidanceEvent.Arrived(null), destinationName()), SpeechPriority.NAVIGATION)
+            finishOutdoorJourney()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val due = lastCrowFliesM < 0 ||
+            lastCrowFliesM - distance >= CROW_STEP_M ||
+            now - lastCrowFliesAtMs >= CROW_INTERVAL_MS
+        if (!due) return
+        lastCrowFliesM = distance
+        lastCrowFliesAtMs = now
+
+        val facing = outdoorHeading?.current()?.takeIf { it.trustworthy }?.degrees
+        val relative = facing?.let {
+            OutdoorHeading.relativeAngle(it, Geo.bearingDeg(here, dest).toFloat()).toDouble()
+        }
+        val text = GuidancePhraser.crowFlies(destinationName(), distance, relative)
+        speakerManager.queueSpeech(text, SpeechPriority.NAVIGATION, dedupeKey = "nav-crow-flies")
         DrishyaState.updateInstruction(text)
     }
 
-    /**
-     * Distances rounded the way a walker can use them. "In 87 meters" implies a precision
-     * GPS does not have and nobody can pace out; "in 90 meters" is the same information
-     * without the false accuracy.
-     */
-    private fun roundedDistancePhrase(metres: Float): String = when {
-        metres >= 1000f -> "%.1f kilometers".format(metres / 1000f)
-        metres >= 100f -> "${(metres / 10f).roundToInt() * 10} meters"
-        metres >= 20f -> "${(metres / 5f).roundToInt() * 5} meters"
-        else -> "${metres.roundToInt()} meters"
-    }
-
-    /**
-     * Appends which side the turn is on, when the heading is good enough to say so.
-     * Deliberately silent when it is not: naming the wrong side is worse than naming none.
-     */
-    private fun withFacing(
-        step: OutdoorRouteProvider.OutdoorStep,
-        latitude: Double,
-        longitude: Double
-    ): String {
-        val heading = outdoorHeading ?: return step.instruction
-        val next = outdoorSteps?.getOrNull(outdoorStepIndex + 1) ?: return step.instruction
-        val bearing = OutdoorHeading.bearingBetween(latitude, longitude, next.lat, next.lng)
-        val side = heading.turnTowards(bearing) ?: return step.instruction
-        return "${step.instruction}. It's $side."
+    private fun finishOutdoorJourney() {
+        DrishyaState.setNavigationGoal("NONE")
+        clearOutdoorRoute()
+        lastRerouteAtMs = 0L // journey over; the next one starts with a clean cooldown
+        indoorRouter.resetPosition()
     }
 
     private fun clearOutdoorRoute() {
-        outdoorSteps = null
-        outdoorPath = emptyList()
-        outdoorStepIndex = 0
-        maneuverStage.clear()
+        tracker = null
+        needsRoute = false
+        nextFetchIsReroute = false
+        routeFailures = 0
+        lastCrowFliesM = -1.0
         DrishyaState.clearOutdoorRoute()
-        offRouteFixes = 0
-        // NOT lastRerouteAtMs. This runs at the top of fetchOutdoorRoute, which is what a
-        // reroute itself calls — so zeroing the stamp here wiped the cooldown that
-        // checkOffRoute had just set, moments before, to rate-limit exactly this. The
-        // limit never applied: someone walking a footpath the routing data doesn't know
-        // heard "You're off the route. Recalculating." every few seconds, with a network
-        // round trip behind each one. The stamp is cleared where a genuinely NEW journey
-        // starts (see reset and the arrival branch) instead.
+        // NOT lastRerouteAtMs: it is cleared only where a genuinely NEW journey starts
+        // (reset and arrival), so a reroute can never wipe its own cooldown.
     }
 
-    /**
-     * Detects walking off the planned path and re-plans from where the user actually is.
-     *
-     * Straight-line distance to the destination cannot catch this: it keeps falling while
-     * the user walks confidently down the wrong street, so the app would happily count
-     * metres down all the way to a wall. Cross-track distance to the route polyline is what
-     * actually notices.
-     *
-     * A single GPS fix is never trusted — urban multipath routinely throws one 40 m sideways
-     * — so it takes [OFF_ROUTE_CONSECUTIVE_FIXES] consecutive bad fixes to trigger, and
-     * reroutes are rate-limited so a genuinely lost user isn't buried in re-planning.
-     */
-    private fun checkOffRoute(latitude: Double, longitude: Double) {
-        val path = outdoorPath
-        if (path.size < 2 || rerouteInFlight) return
-
-        val deviation = distanceToPathMetres(latitude, longitude, path)
-        if (deviation <= OFF_ROUTE_THRESHOLD_M) {
-            offRouteFixes = 0
-            return
-        }
-
-        offRouteFixes++
-        if (offRouteFixes < OFF_ROUTE_CONSECUTIVE_FIXES) return
-
-        val now = System.currentTimeMillis()
-        if (now - lastRerouteAtMs < REROUTE_COOLDOWN_MS) return
-
-        lastRerouteAtMs = now
-        offRouteFixes = 0
-        rerouteInFlight = true
-        Log.i(TAG, "Off route by ${deviation.roundToInt()} m — recalculating")
-        speakerManager.speak("You're off the route. Recalculating.", SpeechPriority.NAVIGATION)
-        fetchOutdoorRoute()
-    }
-
-    /**
-     * Refreshes the remaining distance and arrival estimate from where the user actually is.
-     * The ETA is scaled by how much of the route is left rather than recomputed, so it keeps
-     * the routing service's own view of walking pace for this particular path.
-     */
-    private fun updateRouteProgress(latitude: Double, longitude: Double) {
-        val remaining = remainingAlongRoute(latitude, longitude) ?: return
-        val eta = if (routeTotalM > 0f) {
-            (routeTotalSeconds * (remaining / routeTotalM)).roundToInt().coerceAtLeast(0)
-        } else 0
-        DrishyaState.updateOutdoorProgress(remaining, eta)
-    }
-
-    /** Shortest distance in metres from a point to the route path (any segment). */
-    private fun distanceToPathMetres(
-        lat: Double,
-        lng: Double,
-        path: List<OutdoorRouteProvider.RoutePoint>
-    ): Float {
-        var best = Float.MAX_VALUE
-        val out = FloatArray(1)
-        for (i in 0 until path.size - 1) {
-            val d = distanceToSegmentMetres(lat, lng, path[i], path[i + 1], out)
-            if (d < best) best = d
-        }
-        return best
-    }
-
-    /**
-     * How much of the route is actually left, measured ALONG the path from where the user
-     * is now.
-     *
-     * The figure shown and spoken used to be the route's total length, captured once when
-     * the route was fetched and then never touched — so "1.2 kilometers to go" stayed
-     * 1.2 kilometres the whole way there, and asking "how far" after ten minutes of walking
-     * gave the same answer as at the front door.
-     *
-     * This snaps the user onto the nearest point of the polyline and sums what remains from
-     * there: the tail of the segment they are on, plus every segment after it. Straight-line
-     * distance to the destination would be a different and smaller number, and would tell
-     * someone walking a bend that they were nearly there.
-     */
-    private fun remainingAlongRoute(lat: Double, lng: Double): Float? {
-        val path = outdoorPath
-        if (path.size < 2) return null
-
-        var bestDistance = Float.MAX_VALUE
-        var bestIndex = -1
-        var bestT = 0.0
-
-        for (i in 0 until path.size - 1) {
-            val t = projectionOnSegment(lat, lng, path[i], path[i + 1])
-            val d = distanceToProjection(lat, lng, path[i], path[i + 1], t)
-            if (d < bestDistance) {
-                bestDistance = d
-                bestIndex = i
-                bestT = t
-            }
-        }
-        if (bestIndex < 0) return null
-
-        var remaining = segmentLengthMetres(path[bestIndex], path[bestIndex + 1]) * (1.0 - bestT)
-        for (i in bestIndex + 1 until path.size - 1) {
-            remaining += segmentLengthMetres(path[i], path[i + 1])
-        }
-        return remaining.toFloat()
-    }
-
-    /** Where along [a]→[b] the point projects, clamped to the segment (0 = a, 1 = b). */
-    private fun projectionOnSegment(
-        lat: Double,
-        lng: Double,
-        a: OutdoorRouteProvider.RoutePoint,
-        b: OutdoorRouteProvider.RoutePoint
-    ): Double {
-        val lngScale = METRES_PER_DEGREE * kotlin.math.cos(Math.toRadians(lat))
-        val px = (lng - a.lng) * lngScale
-        val py = (lat - a.lat) * METRES_PER_DEGREE
-        val bx = (b.lng - a.lng) * lngScale
-        val by = (b.lat - a.lat) * METRES_PER_DEGREE
-        val lenSq = bx * bx + by * by
-        return if (lenSq <= 0.0) 0.0 else ((px * bx + py * by) / lenSq).coerceIn(0.0, 1.0)
-    }
-
-    private fun distanceToProjection(
-        lat: Double,
-        lng: Double,
-        a: OutdoorRouteProvider.RoutePoint,
-        b: OutdoorRouteProvider.RoutePoint,
-        t: Double
-    ): Float {
-        val lngScale = METRES_PER_DEGREE * kotlin.math.cos(Math.toRadians(lat))
-        val px = (lng - a.lng) * lngScale
-        val py = (lat - a.lat) * METRES_PER_DEGREE
-        val bx = (b.lng - a.lng) * lngScale
-        val by = (b.lat - a.lat) * METRES_PER_DEGREE
-        val dx = px - t * bx
-        val dy = py - t * by
-        return kotlin.math.sqrt(dx * dx + dy * dy).toFloat()
-    }
-
-    private fun segmentLengthMetres(
-        a: OutdoorRouteProvider.RoutePoint,
-        b: OutdoorRouteProvider.RoutePoint
-    ): Double {
-        val lngScale = METRES_PER_DEGREE * kotlin.math.cos(Math.toRadians(a.lat))
-        val dx = (b.lng - a.lng) * lngScale
-        val dy = (b.lat - a.lat) * METRES_PER_DEGREE
-        return kotlin.math.sqrt(dx * dx + dy * dy)
-    }
-
-    /**
-     * Point-to-segment distance. Latitude/longitude are projected to a local flat plane
-     * first — over a walking route's segment lengths the error is negligible, and it avoids
-     * a geodesic solve per segment on every GPS fix.
-     */
-    private fun distanceToSegmentMetres(
-        lat: Double,
-        lng: Double,
-        a: OutdoorRouteProvider.RoutePoint,
-        b: OutdoorRouteProvider.RoutePoint,
-        scratch: FloatArray
-    ): Float {
-        val latScale = 111_320.0
-        val lngScale = 111_320.0 * kotlin.math.cos(Math.toRadians(lat))
-        val px = (lng - a.lng) * lngScale
-        val py = (lat - a.lat) * latScale
-        val bx = (b.lng - a.lng) * lngScale
-        val by = (b.lat - a.lat) * latScale
-        val lenSq = bx * bx + by * by
-        val t = if (lenSq <= 0.0) 0.0 else ((px * bx + py * by) / lenSq).coerceIn(0.0, 1.0)
-        val dx = px - t * bx
-        val dy = py - t * by
-        scratch[0] = kotlin.math.sqrt(dx * dx + dy * dy).toFloat()
-        return scratch[0]
-    }
+    /** The destination as it should be spoken ("apollo pharmacy", not "APOLLO_PHARMACY"). */
+    private fun destinationName(): String =
+        DrishyaState.activeGoal.replace('_', ' ').lowercase().ifBlank { "your destination" }
 
     /**
      * Called the moment a new goal is activated (via DrishyaState.onGoalActivated) so the
@@ -654,13 +381,16 @@ class NavigationEngine(
      */
     fun onGoalActivated() {
         if (!DrishyaState.isNavigating) return
-        // Outdoor goals (real coordinates): announce, then try to upgrade from straight-line
-        // guidance to real footpath turn-by-turn via the routing server (offline-safe: on
-        // any failure outdoorSteps stays null and the GPS distance loop guides as before).
+        // Outdoor goals (real coordinates): fetch a walking route and hand it to the
+        // RouteTracker. Offline-safe: if no route comes back, crow-flies guidance runs and
+        // the fetch keeps retrying in the background.
         if (DrishyaState.destinationLatitude != 0.0 || DrishyaState.destinationLongitude != 0.0) {
-            speakerManager.speak("Navigating to ${DrishyaState.activeGoal.lowercase()}", SpeechPriority.NAVIGATION)
+            speakerManager.speak("Finding a walking route to ${destinationName()}.", SpeechPriority.NAVIGATION)
             traceRecorder?.goal(System.currentTimeMillis(), DrishyaState.activeGoal)
-            fetchOutdoorRoute()
+            clearOutdoorRoute()
+            needsRoute = true
+            nextFetchIsReroute = false
+            tryFetchRoute()
             return
         }
         if (DrishyaState.activeGoal == lastKnownIndoorGoal) {
@@ -955,12 +685,31 @@ class NavigationEngine(
      * Resets the navigation session filters.
      */
     fun reset() {
-        lastAnnouncedDistance = -1f
         lastIndoorDirections = null
         lastOcrCalibrationTimes.clear()
         lastKnownIndoorGoal = null
         clearOutdoorRoute()
         lastRerouteAtMs = 0L
         indoorRouter.resetPosition()
+    }
+
+    private companion object {
+        /** Used when a fix carries no accuracy figure. */
+        const val DEFAULT_ACCURACY_M = 15f
+
+        /** "Turn left now" said 6 s late is wrong, not cautious: drop it instead. */
+        const val EXECUTE_TTL_MS = 6_000L
+        const val REASSURE_TTL_MS = 5_000L
+
+        /** Minimum gap between reroutes (and between retries of a failed fetch). */
+        const val REROUTE_COOLDOWN_MS = 20_000L
+
+        /** Crow-flies fallback: speak every 50 m of progress or every 90 s. */
+        const val CROW_STEP_M = 50.0
+        const val CROW_INTERVAL_MS = 90_000L
+        const val CROW_ARRIVE_M = 15.0
+
+        /** Measure the route's starting direction a few metres in, past any kink at the pin. */
+        const val DEPARTURE_BEARING_AT_M = 10.0
     }
 }

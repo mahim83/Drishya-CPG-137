@@ -185,4 +185,31 @@ class SpeechQueueTest {
         assertNull(q.peek(t0))
         assertTrue(q.isEmpty())
     }
+
+    // ── Interrupting what is already playing ──
+
+    @Test
+    fun `an interrupting message cuts off lower-priority speech`() {
+        val turn = Utterance("Turn left now.", SpeechPriority.NAVIGATION, interrupts = true)
+        assertTrue(SpeechQueue.mayInterrupt(playing = SpeechPriority.OBJECT, incoming = turn))
+    }
+
+    @Test
+    fun `an interrupting message never cuts off a safety warning`() {
+        // "Turn left now" must wait for "step down ahead" to finish, not truncate it.
+        val turn = Utterance("Turn left now.", SpeechPriority.NAVIGATION, interrupts = true)
+        assertEquals(false, SpeechQueue.mayInterrupt(playing = SpeechPriority.SAFETY, incoming = turn))
+    }
+
+    @Test
+    fun `a message that does not ask to interrupt never does`() {
+        val calm = Utterance("On track.", SpeechPriority.NAVIGATION)
+        assertEquals(false, SpeechQueue.mayInterrupt(playing = SpeechPriority.AMBIENT, incoming = calm))
+    }
+
+    @Test
+    fun `interrupting silence is trivially allowed`() {
+        val answer = Utterance("Yes?", SpeechPriority.DIRECT_ANSWER, interrupts = true)
+        assertTrue(SpeechQueue.mayInterrupt(playing = null, incoming = answer))
+    }
 }

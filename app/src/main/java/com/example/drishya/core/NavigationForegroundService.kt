@@ -975,15 +975,7 @@ class NavigationForegroundService : LifecycleService() {
                     // On a street route, "how far" has a real answer — distance and time
                     // remaining came back with the route and were previously only shown
                     // on screen, which is no use to the person the app is for.
-                    DrishyaState.routeRemainingM > 0f -> buildString {
-                        append("Heading to $goal. ")
-                        append(spokenDistance(DrishyaState.routeRemainingM))
-                        if (DrishyaState.routeEtaSeconds > 0) {
-                            append(", about ${(DrishyaState.routeEtaSeconds / 60f).roundToInt()} minutes")
-                        }
-                        append(" to go.")
-                        if (instruction.isNotBlank()) append(" $instruction")
-                    }
+                    DrishyaState.routeRemainingM > 0f -> streetProgressReport(goal)
                     instruction.isNotBlank() -> "Heading to $goal. $instruction"
                     else -> "Heading to $goal."
                 }
@@ -1004,7 +996,9 @@ class NavigationForegroundService : LifecycleService() {
                     maneuver.isBlank() -> DrishyaState.currentInstruction
                         .ifBlank { "Keep going. I'll tell you at the next turn." }
                     DrishyaState.nextManeuverDistanceM > 0f ->
-                        "In ${DrishyaState.nextManeuverDistanceM.roundToInt()} meters, $maneuver"
+                        "In ${com.example.drishya.navigation.GuidancePhraser.distance(
+                            DrishyaState.nextManeuverDistanceM.toDouble()
+                        )}, $maneuver."
                     else -> maneuver
                 }
             }
@@ -1235,15 +1229,21 @@ class NavigationForegroundService : LifecycleService() {
         val goal = conversation.activeDestination
             ?: DrishyaState.activeGoal.lowercase().replace('_', ' ')
 
-        val remaining = DrishyaState.routeRemainingM
-        if (remaining > 0f) {
-            val eta = if (DrishyaState.routeEtaSeconds > 0) {
-                ", about ${(DrishyaState.routeEtaSeconds / 60f).roundToInt()} minutes"
-            } else ""
-            return "${spokenDistance(remaining)}$eta to go to $goal."
-        }
+        if (DrishyaState.routeRemainingM > 0f) return streetProgressReport(goal)
         val instruction = DrishyaState.currentInstruction
         return if (instruction.isNotBlank()) "On the way to $goal. $instruction." else "On the way to $goal."
+    }
+
+    /** Distance, time and next turn on a street route, from the live route state. */
+    private fun streetProgressReport(goal: String): String {
+        val next = DrishyaState.nextManeuver.takeIf { it.isNotBlank() }
+        return com.example.drishya.navigation.GuidancePhraser.progressReport(
+            destinationName = goal,
+            remainingM = DrishyaState.routeRemainingM.toDouble(),
+            etaSeconds = DrishyaState.routeEtaSeconds,
+            nextTurn = next,
+            nextTurnM = next?.let { DrishyaState.nextManeuverDistanceM.toDouble() }
+        )
     }
 
     private fun askForDestination(prompt: String = "Where would you like to go?") {
@@ -2018,6 +2018,11 @@ class NavigationForegroundService : LifecycleService() {
 
             // Start Location Updates
             locationProvider.startLocationUpdates { location ->
+                // One fix a second while a street route is being guided, five otherwise.
+                locationProvider.setNavigationMode(
+                    DrishyaState.isNavigating &&
+                        (DrishyaState.destinationLatitude != 0.0 || DrishyaState.destinationLongitude != 0.0)
+                )
                 if (!DrishyaState.isSimulationMode) {
                     DrishyaState.updateLocation(
                         latitude = location.latitude,
@@ -2026,7 +2031,11 @@ class NavigationForegroundService : LifecycleService() {
                         speed = location.speed
                     )
                     onLocationFix(location)
-                    navigationEngine.processLocationUpdate(location.latitude, location.longitude)
+                    navigationEngine.processLocationUpdate(
+                        latitude = location.latitude,
+                        longitude = location.longitude,
+                        accuracyM = if (location.hasAccuracy()) location.accuracy else 50f
+                    )
                 }
             }
         }

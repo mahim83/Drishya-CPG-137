@@ -218,9 +218,12 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
     fun interruptAndSpeak(
         text: String,
         priority: SpeechPriority = SpeechPriority.DIRECT_ANSWER,
+        ttlMs: Long = priority.defaultTtlMs,
         onDone: (() -> Unit)? = null
     ) {
-        enqueue(Utterance(text = text, priority = priority, interrupts = true, onDone = onDone))
+        enqueue(
+            Utterance(text = text, priority = priority, ttlMs = ttlMs, interrupts = true, onDone = onDone)
+        )
     }
 
     /** Explicitly the polite lane: never interrupts, drops itself if it goes stale. */
@@ -309,10 +312,11 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
 
     private fun enqueue(utterance: Utterance) {
         mainHandler.post {
-            if (utterance.interrupts) {
-                // Interrupting requests are the user's, or a hazard's. Stop the current
-                // sentence first so the new one is not queued behind the thing it exists to
-                // replace.
+            if (com.example.drishya.voice.SpeechQueue.mayInterrupt(active?.priority, utterance)) {
+                // Interrupting requests are the user's, a hazard's, or a turn that is due
+                // now. Stop the current sentence first so the new one is not queued behind
+                // the thing it exists to replace — unless what's playing outranks it (a
+                // hazard warning is never cut off by a turn instruction or a reply).
                 stopEngineAndClearActive()
             }
             val admission = queue.offer(utterance, System.currentTimeMillis())

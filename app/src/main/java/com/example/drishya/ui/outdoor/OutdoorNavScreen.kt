@@ -2,6 +2,7 @@ package com.example.drishya.ui.outdoor
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -38,7 +39,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -47,7 +53,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.drishya.core.DrishyaState
+import com.example.drishya.navigation.Geo
+import com.example.drishya.navigation.GuidancePhraser
 import com.example.drishya.navigation.PlaceSearchProvider
+import com.example.drishya.navigation.RouteGeometry
 import com.google.android.gms.maps.model.CameraPosition
 import com.google.android.gms.maps.model.LatLng
 import com.google.maps.android.compose.CameraPositionState
@@ -112,6 +121,8 @@ fun OutdoorNavScreen(
     var navigating by remember { mutableStateOf(DrishyaState.isNavigating) }
     var maneuver by remember { mutableStateOf(DrishyaState.nextManeuver) }
     var maneuverDistance by remember { mutableStateOf(DrishyaState.nextManeuverDistanceM) }
+    var maneuverType by remember { mutableStateOf(DrishyaState.nextManeuverType) }
+    var alongM by remember { mutableStateOf(DrishyaState.routeAlongM) }
     var remainingM by remember { mutableStateOf(DrishyaState.routeRemainingM) }
     var etaSeconds by remember { mutableStateOf(DrishyaState.routeEtaSeconds) }
     var destination by remember { mutableStateOf(DrishyaState.destinationName) }
@@ -128,6 +139,8 @@ fun OutdoorNavScreen(
             navigating = DrishyaState.isNavigating
             maneuver = DrishyaState.nextManeuver
             maneuverDistance = DrishyaState.nextManeuverDistanceM
+            maneuverType = DrishyaState.nextManeuverType
+            alongM = DrishyaState.routeAlongM
             remainingM = DrishyaState.routeRemainingM
             etaSeconds = DrishyaState.routeEtaSeconds
             destination = DrishyaState.destinationName
@@ -237,16 +250,40 @@ fun OutdoorNavScreen(
                 }
             }
             if (routePath.size >= 2) {
+                // Walked part grey, part still ahead blue — the way Google Maps draws it, so
+                // a helper glancing at the screen sees at once how much is left.
+                val geometry = remember(routePath) {
+                    RouteGeometry(routePath.map { Geo.LatLng(it.first, it.second) })
+                }
+                val (walked, ahead) = remember(geometry, alongM) { geometry.split(alongM.toDouble()) }
+                if (walked.size >= 2) {
+                    Polyline(
+                        points = walked.map { LatLng(it.lat, it.lng) },
+                        color = ROUTE_WALKED,
+                        width = 14f
+                    )
+                }
                 Polyline(
-                    points = routePath.map { LatLng(it.first, it.second) },
-                    color = Color(0xFF4F46E5),
-                    width = 14f
+                    points = ahead.map { LatLng(it.lat, it.lng) },
+                    color = ACCENT,
+                    width = 16f
                 )
             }
         }
 
-        // ── Search ──
-        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+        // ── Turn banner (navigating) ──
+        if (navigating && hasFix) {
+            TurnBanner(
+                type = maneuverType,
+                distanceM = maneuverDistance,
+                text = maneuver,
+                remainingM = remainingM,
+                modifier = Modifier.fillMaxWidth().padding(12.dp)
+            )
+        }
+
+        // ── Search (not navigating) ──
+        if (!navigating) Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -352,27 +389,31 @@ fun OutdoorNavScreen(
                     fontSize = 14.sp
                 )
             } else if (navigating) {
-                Text(
-                    text = maneuver.ifBlank { "Follow the route" },
-                    color = TEXT_PRIMARY,
-                    fontSize = 21.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                if (maneuverDistance > 0f) {
-                    Spacer(modifier = Modifier.height(2.dp))
+                // Google Maps' bottom bar: minutes left in large type, then distance and
+                // the clock time of arrival.
+                Row(verticalAlignment = Alignment.Bottom) {
                     Text(
-                        text = "in ${maneuverDistance.roundToInt()} m",
-                        color = ACCENT,
+                        text = if (etaSeconds > 0) "${(etaSeconds / 60f).roundToInt().coerceAtLeast(1)} min" else "—",
+                        color = ETA_GREEN,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = summaryLine(remainingM, etaSeconds),
+                        color = TEXT_SECONDARY,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                }
+                if (destination.isNotBlank()) {
+                    Text(
+                        text = destination,
+                        color = TEXT_PRIMARY,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = summaryLine(destination, remainingM, etaSeconds),
-                    color = TEXT_SECONDARY,
-                    fontSize = 14.sp
-                )
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
                     onClick = { DrishyaState.onStopNavigation?.invoke() },
@@ -435,12 +476,95 @@ private fun PlaceRow(place: PlaceSearchProvider.Place, onPick: () -> Unit) {
     }
 }
 
-private fun summaryLine(destination: String, remainingM: Float, etaSeconds: Int): String {
+private fun summaryLine(remainingM: Float, etaSeconds: Int): String {
     val parts = mutableListOf<String>()
-    if (destination.isNotBlank()) parts.add(destination)
     if (remainingM > 0f) parts.add(formatDistance(remainingM))
-    if (etaSeconds > 0) parts.add("${(etaSeconds / 60f).roundToInt()} min")
+    if (etaSeconds > 0) {
+        val arrive = java.time.LocalTime.now().plusSeconds(etaSeconds.toLong())
+        parts.add("arrive " + arrive.format(java.time.format.DateTimeFormatter.ofPattern("h:mm a")))
+    }
     return parts.joinToString(" · ").ifBlank { "Route active" }
+}
+
+/**
+ * The green instruction card across the top of the map in navigation, as in Google Maps:
+ * an arrow for the turn, the distance in large type, and the turn with its street.
+ * Read as a single sentence by TalkBack.
+ */
+@Composable
+private fun TurnBanner(
+    type: String,
+    distanceM: Float,
+    text: String,
+    remainingM: Float,
+    modifier: Modifier = Modifier
+) {
+    val hasTurn = text.isNotBlank()
+    val distanceText = when {
+        hasTurn && distanceM > 0f -> GuidancePhraser.distance(distanceM.toDouble()).replace(" meters", " m")
+            .replace(" kilometers", " km")
+        !hasTurn && remainingM > 0f -> formatDistance(remainingM)
+        else -> ""
+    }
+    val line = if (hasTurn) text.replaceFirstChar { it.uppercaseChar() } else "Continue to your destination"
+    val spoken = if (hasTurn && distanceM > 0f) {
+        "In ${GuidancePhraser.distance(distanceM.toDouble())}, $text"
+    } else line
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(BANNER_GREEN)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .semantics { contentDescription = spoken }
+    ) {
+        TurnArrow(type = if (hasTurn) type else "STRAIGHT", modifier = Modifier.size(52.dp))
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            if (distanceText.isNotBlank()) {
+                Text(distanceText, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+            }
+            Text(line, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+/** A white arrow pointing the way to turn. Drawn, so no icon pack is needed. */
+@Composable
+private fun TurnArrow(type: String, modifier: Modifier = Modifier) {
+    val angle = when (type) {
+        "LEFT" -> -90f
+        "RIGHT" -> 90f
+        "SLIGHT_LEFT" -> -45f
+        "SLIGHT_RIGHT" -> 45f
+        "SHARP_LEFT" -> -135f
+        "SHARP_RIGHT" -> 135f
+        "KEEP_LEFT" -> -25f
+        "KEEP_RIGHT" -> 25f
+        "UTURN" -> 180f
+        else -> 0f
+    }
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = w * 0.13f
+        if (type == "ROUNDABOUT") {
+            drawCircle(Color.White, radius = w * 0.26f, center = Offset(w / 2, h * 0.42f), style = Stroke(stroke))
+            drawLine(Color.White, Offset(w / 2, h * 0.68f), Offset(w / 2, h * 0.95f), stroke, StrokeCap.Round)
+            return@Canvas
+        }
+        rotate(angle) {
+            drawLine(Color.White, Offset(w / 2, h * 0.88f), Offset(w / 2, h * 0.28f), stroke, StrokeCap.Round)
+            val head = Path().apply {
+                moveTo(w / 2, h * 0.06f)
+                lineTo(w * 0.80f, h * 0.40f)
+                lineTo(w * 0.20f, h * 0.40f)
+                close()
+            }
+            drawPath(head, Color.White)
+        }
+    }
 }
 
 private fun statusLine(
@@ -466,6 +590,9 @@ private fun formatDistance(metres: Float): String =
 private val ACCENT = Color(0xFF4F46E5)
 private val TEXT_PRIMARY = Color(0xFF0F172A)
 private val TEXT_SECONDARY = Color(0xFF64748B)
+private val BANNER_GREEN = Color(0xFF0B6E4F)
+private val ETA_GREEN = Color(0xFF0B7A3E)
+private val ROUTE_WALKED = Color(0xFF9AA5B1)
 private const val NAV_ZOOM = 17f
 
 /** A slight lean forward while navigating, so more of the route ahead is on screen. */

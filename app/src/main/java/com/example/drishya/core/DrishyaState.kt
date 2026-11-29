@@ -276,6 +276,16 @@ object DrishyaState {
     var nextManeuverDistanceM: Float = 0f
         private set
 
+    /** The next maneuver's kind (a ManeuverType name), so the map can draw its arrow. */
+    @Volatile
+    var nextManeuverType: String = ""
+        private set
+
+    /** How far along the route the walker is, so the map can grey out what's behind them. */
+    @Volatile
+    var routeAlongM: Float = 0f
+        private set
+
     /** Whole-route remaining figures, for the bottom sheet. */
     @Volatile
     var routeRemainingM: Float = 0f
@@ -319,15 +329,17 @@ object DrishyaState {
      * every fix, or the figure the user hears is whatever it was at the front door.
      */
     @Synchronized
-    fun updateOutdoorProgress(remainingM: Float, etaSeconds: Int) {
+    fun updateOutdoorProgress(remainingM: Float, etaSeconds: Int, alongM: Float = 0f) {
         routeRemainingM = remainingM
         routeEtaSeconds = etaSeconds
+        routeAlongM = alongM
     }
 
     @Synchronized
-    fun updateNextManeuver(text: String, distanceM: Float) {
+    fun updateNextManeuver(text: String, distanceM: Float, type: String = "") {
         nextManeuver = text
         nextManeuverDistanceM = distanceM
+        nextManeuverType = type
     }
 
     @Synchronized
@@ -337,6 +349,8 @@ object DrishyaState {
         routeEtaSeconds = 0
         nextManeuver = ""
         nextManeuverDistanceM = 0f
+        nextManeuverType = ""
+        routeAlongM = 0f
         destinationName = ""
         destinationLatLng = null
     }
