@@ -1,0 +1,5 @@
+Wake-word models from openWakeWord (https://github.com/dscripka/openWakeWord, v0.5.1).
+- melspectrogram.tflite, embedding_model.tflite: openWakeWord feature models (Apache-2.0 project;
+  the embedding is derived from Google's speech_embedding model).
+- wake_model.tflite: currently the pre-trained "hey jarvis" model, CC BY-NC-SA 4.0 (non-commercial).
+  It is a stand-in for testing the engine; replace it with the custom "hey drishya" model.

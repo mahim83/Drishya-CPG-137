@@ -317,7 +317,19 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
                 // now. Stop the current sentence first so the new one is not queued behind
                 // the thing it exists to replace — unless what's playing outranks it (a
                 // hazard warning is never cut off by a turn instruction or a reply).
-                stopEngineAndClearActive()
+                val cut = active
+                val resumed = cut?.let {
+                    com.example.drishya.voice.SpeechQueue.resumeAfterInterruption(it, utterance)
+                }
+                // A resumed answer carries the cut one's follow-up; it must not run twice.
+                stopEngineAndClearActive(runStrandedOnDone = resumed == null)
+                if (resumed != null) {
+                    queue.offer(resumed, System.currentTimeMillis())
+                    VoiceLog.record(
+                        VoiceLog.Stage.INTERRUPT,
+                        "${cut.priority.name} cut by hazard; will finish after: ${cut.text.take(40)}"
+                    )
+                }
             }
             val admission = queue.offer(utterance, System.currentTimeMillis())
             VoiceLog.record(
@@ -443,7 +455,7 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
         pump()
     }
 
-    private fun stopEngineAndClearActive() {
+    private fun stopEngineAndClearActive(runStrandedOnDone: Boolean = true) {
         mainHandler.removeCallbacks(watchdog)
         val stranded = active
         active = null
@@ -453,7 +465,7 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
         DrishyaState.setTtsSpeaking(false)
         // A caller waiting on this utterance still needs its continuation to run, or a
         // chained action (opening the mic, restarting the service) never happens.
-        stranded?.onDone?.let { mainHandler.post(it) }
+        if (runStrandedOnDone) stranded?.onDone?.let { mainHandler.post(it) }
     }
 
     // ── Watchdog ────────────────────────────────────────────────────────────────────

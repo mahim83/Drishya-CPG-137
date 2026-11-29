@@ -55,6 +55,16 @@ class NavigationForegroundService : LifecycleService() {
     private lateinit var firebaseManager: FirebaseManager
     private lateinit var locationProvider: LocationProvider
     private lateinit var voiceIntentManager: VoiceIntentManager
+
+    /**
+     * On-device "Hey Jarvis" detector. When available, idle listening is this — silent,
+     * offline, continuous — instead of re-arming the system recogniser every few seconds.
+     */
+    private lateinit var wakeWordListener: com.example.drishya.wakeword.WakeWordListener
+
+    /** The current command session was opened by the wake-word engine (not a button). */
+    @Volatile
+    private var wakeTriggered = false
     private var mediaSession: MediaSession? = null
 
     // ── The announcer pipeline ──
@@ -416,6 +426,11 @@ class NavigationForegroundService : LifecycleService() {
         }
 
         voiceIntentManager = VoiceIntentManager(this)
+        wakeWordListener = com.example.drishya.wakeword.WakeWordListener(this).also {
+            // Keeps running while the app talks (a restart costs ~1.3 s of warm-up), but its
+            // detections are ignored then — some prompts say "Hey Jarvis" themselves.
+            it.suppressed = { DrishyaState.isTtsSpeaking }
+        }
         // Destinations from the ACTIVE map (including AI-ingested rooms the hardcoded
         // vocabulary has never heard of, like "kitchen"): resolve spoken text against
         // the live map's names and aliases.
@@ -499,6 +514,7 @@ class NavigationForegroundService : LifecycleService() {
                 //    to "Drishya" is ignored.
                 val commandSession = commandModeRequested
                 commandModeRequested = false
+                if (!commandSession) wakeTriggered = false
 
                 // ── Why the mic waits for the app to finish talking ──
                 //
@@ -562,8 +578,24 @@ class NavigationForegroundService : LifecycleService() {
                     delay(150L)
                     waitedForTts += 150
                 }
+                // ── Idle: wait for "Hey Jarvis" on the wake-word engine ──
+                // No recogniser runs while waiting, so nothing beeps, nothing needs the
+                // network, and nothing has to guess at the name. Map recording keeps the
+                // recogniser loop, because its commands are spoken WITHOUT the wake word.
+                if (!commandSession && wakeWordListener.isAvailable && !voiceIntentManager.mappingMode) {
+                    voiceIntentManager.unmuteRecognizerBeep() // no passive sessions left to hide
+                    if (awaitWakeWord()) {
+                        wakeTriggered = true
+                        commandModeRequested = true
+                        goTo(ConversationState.LISTENING)
+                    }
+                    continue
+                }
+
                 if (commandSession) {
-                    earconPlayer.listening()
+                    // One "speak now" cue, not two: after the wake engine the recogniser's own
+                    // start tone is that cue; a button press still gets the earcon.
+                    if (!wakeTriggered) earconPlayer.listening()
                     // Only NOW gate app speech: the user is about to speak a command and we
                     // must not talk over them. Cleared in finally so guidance flows again.
                     DrishyaState.setVoiceCaptureActive(true)
@@ -623,6 +655,28 @@ class NavigationForegroundService : LifecycleService() {
                     delay(250L)
                 }
             }
+        }
+    }
+
+    /**
+     * Runs the wake-word engine until it hears "Hey Jarvis" (true), or until something else
+     * needs the microphone — a button press, "stop listening", a lost permission (false).
+     * Always releases the mic before returning, so the recogniser can open next.
+     */
+    private suspend fun awaitWakeWord(): Boolean {
+        val heard = java.util.concurrent.atomic.AtomicBoolean(false)
+        wakeWordListener.start { heard.set(true) }
+        try {
+            while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                if (heard.get()) return true
+                if (commandModeRequested || DrishyaState.isListeningPaused || voiceIntentManager.mappingMode) {
+                    return false
+                }
+                delay(80L)
+            }
+            return false
+        } finally {
+            wakeWordListener.stop()
         }
     }
 
@@ -739,7 +793,7 @@ class NavigationForegroundService : LifecycleService() {
         conversation.noteUnanswered()
         if (conversation.shouldGiveUpAsking()) {
             goTo(ConversationState.IDLE)
-            answer("I still didn't hear a destination. Say, Hey Drishya, when you're ready.")
+            answer("I still didn't hear a destination. Say, Hey Jarvis, when you're ready.")
         } else {
             commandModeRequested = true
             answer("I didn't hear a destination. You can say the name of a place.")
@@ -2244,6 +2298,7 @@ class NavigationForegroundService : LifecycleService() {
         listeningLoopJob = null
         mediaSession?.release()
         voiceIntentManager.destroy()
+        wakeWordListener.release()
         stepDetector.stop()
         compassSensor.stop()
         // NOT destroyed: the pipeline is process-scoped and shared with the UI, and this

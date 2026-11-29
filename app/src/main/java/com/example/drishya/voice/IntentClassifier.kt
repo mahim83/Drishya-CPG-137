@@ -83,13 +83,17 @@ object IntentClassifier {
     // ── Wake word ───────────────────────────────────────────────────────────────────
 
     /**
-     * True if the text plausibly contains "Drishya". The English recogniser mangles the name
-     * badly, so a substring hit on its stable middle plus a fuzzy match on the whole word.
+     * True if the text plausibly contains the wake word, "Jarvis".
+     *
+     * The wake word was "Drishya" until the field logs showed the recogniser couldn't write
+     * the name down at all (see CLAUDE.md). The on-device wake-word engine now listens for
+     * "Hey Jarvis", and these recogniser paths (command sessions, map recording, the
+     * fallback loop) must agree with it — so "Drishya" no longer wakes anything.
      */
     fun containsWakeWord(text: String): Boolean {
         val up = text.uppercase(Locale.US)
-        if (up.contains("DRISH") || up.contains("RISHYA")) return true
-        return up.split(Regex("[^A-Z]+")).filter { it.length >= 4 }.any { isWakeToken(it) }
+        if (up.contains("JARVIS")) return true
+        return up.split(Regex("[^A-Z]+")).filter { it.length >= 5 }.any { isWakeToken(it) }
     }
 
     /**
@@ -103,7 +107,7 @@ object IntentClassifier {
     fun stripWakeWord(text: String): String {
         val words = text.split(Regex("\\s+")).filter { it.isNotBlank() }
         val idx = words.indexOfFirst { isWakeToken(it.uppercase(Locale.US)) }
-        if (idx < 0) return "" // matched only as a glued substring ("HEYDRISHYA")
+        if (idx < 0) return "" // matched only as a glued substring ("HEYJARVIS")
         return words.drop(idx + 1)
             .filter { it.uppercase(Locale.US).trim('.', ',', '!', '?') !in WAKE_TRAILERS }
             .joinToString(" ")
@@ -111,7 +115,7 @@ object IntentClassifier {
     }
 
     /**
-     * True when a single word is plausibly "Drishya".
+     * True when a single word is plausibly "Jarvis".
      *
      * The tolerance was edit distance 1, chosen because 2 lets in KRISHNA and TRISHNA and
      * every false wake answers "Yes?" out of nowhere. But a MISSED wake is the worse failure:
@@ -122,11 +126,13 @@ object IntentClassifier {
      * explicitly. Blocking three known words is a far better trade than refusing every
      * two-character mishear of a name this recogniser mangles constantly.
      */
-    private fun isWakeToken(w: String): Boolean {
-        if (w.contains("DRISH") || w.contains("RISHYA")) return true
+    private fun isWakeToken(raw: String): Boolean {
+        val w = raw.trim('.', ',', '!', '?', '"')
+        if (w.contains("JARVIS")) return true
         if (w in WAKE_VARIANTS) return true
         if (w in NOT_THE_WAKE_WORD) return false
-        return editDistance(w, "DRISHYA") <= 2
+        // One edit only: "Jarvis" is six letters, and two edits reach TRAVIS, DAVIS, HARVIS.
+        return w.length >= 5 && editDistance(w, "JARVIS") <= 1
     }
 
     /**
@@ -151,9 +157,9 @@ object IntentClassifier {
         // entirely — at four or five characters this reached PRIYA, RIYA, DIVYA and ISHA,
         // which is a stranger's name being answered by the phone. Genuine short mishears
         // ("drish", "rishya") already pass the substring test in [isWakeToken] before this.
-        if (candidate.length < 6) return false
+        if (candidate.length < 5) return false
         if (candidate in NOT_THE_WAKE_WORD) return false
-        return editDistance(candidate, "DRISHYA") <= 3
+        return editDistance(candidate, "JARVIS") <= 2
     }
 
     /**
@@ -857,10 +863,7 @@ object IntentClassifier {
     // EXCLUDES common Indian names (DISHA, RICHA, TRISHA, DEESHA): hearing them in nearby
     // conversation false-woke the app.
     private val WAKE_VARIANTS = setOf(
-        "DRISHYA", "DRISHA", "DRISHI", "DRISHYAA", "DRISHYAH", "DRISYA", "DRISHIYA",
-        "TRISHYA", "DISHYA", "DREESHA", "DRESHA", "RISHYA", "DRICHA", "DRISHYAJI",
-        // Seen in Indian-English transcription of this name.
-        "DRUSHYA", "DARSHYA", "DRISYHA", "DHRISHYA", "DRISHYAM", "DIRSHYA"
+        "JARVIS", "JARVES", "JERVIS", "JARWIS", "JAARVIS", "JARVISH", "JARVISS", "DJARVIS"
     )
 
     /**
@@ -875,9 +878,9 @@ object IntentClassifier {
         "HEY", "HEYY", "HAY", "HI", "HII", "HELLO", "OK", "OKAY", "YO", "EY", "AY"
     )
 
+    /** Words close to "Jarvis" that are NOT it — names and words spoken nearby. */
     private val NOT_THE_WAKE_WORD = setOf(
-        "KRISHNA", "TRISHNA", "DISHA", "TRISHA", "RICHA", "DEESHA", "NISHA",
-        "ASHIYA", "DRISHTI", "SHIKHA", "TRISHUL"
+        "TRAVIS", "DAVIS", "HARVIS", "MARVIS", "HARVEY", "MARVIN", "JARRED", "CARVES", "SERVICE"
     )
 
     /**

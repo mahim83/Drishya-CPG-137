@@ -212,4 +212,50 @@ class SpeechQueueTest {
         val answer = Utterance("Yes?", SpeechPriority.DIRECT_ANSWER, interrupts = true)
         assertTrue(SpeechQueue.mayInterrupt(playing = null, incoming = answer))
     }
+
+    // ── An answer cut off by a hazard is finished afterwards ──
+
+    @Test
+    fun `an answer cut off by a safety warning is said again after it`() {
+        // Field report: asking a question, an obstacle was announced mid-answer and the
+        // answer was simply gone. The warning still cuts in; the answer comes back.
+        val answer = Utterance("The Prime Minister of India is Narendra Modi.", SpeechPriority.DIRECT_ANSWER)
+        val hazard = Utterance("Step ahead.", SpeechPriority.SAFETY, interrupts = true)
+        val resumed = SpeechQueue.resumeAfterInterruption(cut = answer, by = hazard)
+        assertNotNull(resumed)
+        assertEquals(answer.text, resumed!!.text)
+        assertEquals(SpeechPriority.DIRECT_ANSWER, resumed.priority)
+        assertEquals(false, resumed.interrupts)
+        // Queued behind the warning: safety outranks it, so it plays next, not first.
+        val q = SpeechQueue()
+        q.offer(resumed, t0)
+        q.offer(utterance("Step ahead.", SpeechPriority.SAFETY), t0)
+        assertEquals("Step ahead.", q.poll(t0)!!.text)
+        assertEquals(answer.text, q.poll(t0)!!.text)
+    }
+
+    @Test
+    fun `reading and route guidance are also resumed after a hazard`() {
+        val hazard = Utterance("Step ahead.", SpeechPriority.SAFETY, interrupts = true)
+        assertNotNull(SpeechQueue.resumeAfterInterruption(Utterance("I can read this: EXIT", SpeechPriority.READING), hazard))
+        assertNotNull(SpeechQueue.resumeAfterInterruption(Utterance("In 30 meters, turn left.", SpeechPriority.NAVIGATION), hazard))
+    }
+
+    @Test
+    fun `commentary is not replayed, and nothing is when the user moved on`() {
+        val hazard = Utterance("Step ahead.", SpeechPriority.SAFETY, interrupts = true)
+        assertNull(SpeechQueue.resumeAfterInterruption(Utterance("Chair ahead.", SpeechPriority.OBJECT), hazard))
+        // The user's own new command cut the old answer: they don't want it back.
+        val newAnswer = Utterance("Yes?", SpeechPriority.DIRECT_ANSWER, interrupts = true)
+        assertNull(SpeechQueue.resumeAfterInterruption(Utterance("Old answer.", SpeechPriority.DIRECT_ANSWER), newAnswer))
+    }
+
+    @Test
+    fun `the resumed answer keeps its follow-up action`() {
+        var ran = false
+        val answer = Utterance("Answer.", SpeechPriority.DIRECT_ANSWER, onDone = { ran = true })
+        val resumed = SpeechQueue.resumeAfterInterruption(answer, Utterance("Step.", SpeechPriority.SAFETY, interrupts = true))!!
+        resumed.onDone!!.invoke()
+        assertTrue(ran)
+    }
 }

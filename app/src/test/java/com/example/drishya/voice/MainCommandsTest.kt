@@ -19,13 +19,13 @@ class MainCommandsTest {
     @Test
     fun `read text`() {
         for (p in listOf(
-            "hey drishya read text", "hey drishya read this",
-            "hey drishya what does this say", "hey drishya what's written here",
-            "hey drishya what is written",
+            "hey jarvis read text", "hey jarvis read this",
+            "hey jarvis what does this say", "hey jarvis what's written here",
+            "hey jarvis what is written",
             // "read it OUT" used to classify as EXIT — the exit pattern is a bare
             // (EXIT|OUT|LEAVE) and was tried first, so asking for a sign to be read
             // started walking the user to the door instead.
-            "hey drishya read it out", "hey drishya read the exit sign"
+            "hey jarvis read it out", "hey jarvis read the exit sign"
         )) {
             assertEquals(p, "READ_TEXT", heard(p))
         }
@@ -33,7 +33,7 @@ class MainCommandsTest {
 
     @Test
     fun `the exit words still route when nothing is being read`() {
-        for (p in listOf("hey drishya take me out", "hey drishya where is the exit")) {
+        for (p in listOf("hey jarvis take me out", "hey jarvis where is the exit")) {
             assertEquals(p, "EXIT", heard(p))
         }
     }
@@ -41,7 +41,7 @@ class MainCommandsTest {
     @Test
     fun `where am i`() {
         for (p in listOf(
-            "hey drishya where am i", "hey drishya where am I right now"
+            "hey jarvis where am i", "hey jarvis where am I right now"
         )) {
             assertEquals(p, "WHERE_AM_I", heard(p))
         }
@@ -50,9 +50,9 @@ class MainCommandsTest {
     @Test
     fun `start mapping and start recording are the same command`() {
         for (p in listOf(
-            "hey drishya start mapping", "hey drishya start recording",
-            "hey drishya begin mapping", "hey drishya start the map",
-            "hey drishya record this place"
+            "hey jarvis start mapping", "hey jarvis start recording",
+            "hey jarvis begin mapping", "hey jarvis start the map",
+            "hey jarvis record this place"
         )) {
             assertEquals(p, "START_MAPPING", heard(p))
         }
@@ -62,9 +62,9 @@ class MainCommandsTest {
     fun `take me to a place`() {
         // Anything not on the indoor map becomes a place query the outdoor search resolves.
         for (p in listOf(
-            "hey drishya take me to Apollo Pharmacy",
-            "hey drishya navigate to Connaught Place",
-            "hey drishya go to the library"
+            "hey jarvis take me to Apollo Pharmacy",
+            "hey jarvis navigate to Connaught Place",
+            "hey jarvis go to the library"
         )) {
             assertTrue(
                 "$p -> ${heard(p)}",
@@ -76,7 +76,7 @@ class MainCommandsTest {
 
     @Test
     fun `take me to preserves the place name for the search`() {
-        val token = heard("hey drishya take me to Apollo Pharmacy")
+        val token = heard("hey jarvis take me to Apollo Pharmacy")
         assertTrue(
             "casing must survive for Places to match: $token",
             token.contains("Apollo Pharmacy")

@@ -341,7 +341,7 @@ Your answer is spoken aloud by text-to-speech, so: answer in 1 to 3 short senten
 For news, weather, sports scores, prices, schedules or anything that depends on today's date, use web search, and mention the date or time the information is from. For general knowledge, explanations, advice and conversation, answer directly without searching.
 Never invent facts. If you are not sure, say so briefly.
 If someone describes an emergency or danger, tell them to call 112 right away.
-If asked to navigate, read text, or describe what is in front of them, tell them to say "Hey Drishya, take me to..." , "Hey Drishya, read this" or "Hey Drishya, what's in front of me".`;
+If asked to navigate, read text, or describe what is in front of them, tell them to say "Hey Jarvis, take me to...", "Hey Jarvis, read this" or "Hey Jarvis, what's in front of me".`;
 }
 
 /** Calls the OpenAI Responses API and returns the assistant's output text. */

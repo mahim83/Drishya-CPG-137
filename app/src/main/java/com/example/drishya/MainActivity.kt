@@ -74,7 +74,7 @@ class MainActivity : ComponentActivity() {
     ) { isGranted: Boolean ->
         if (isGranted) {
             Toast.makeText(this, "Audio permission granted.", Toast.LENGTH_SHORT).show()
-            speakerManager.speak("Permission granted. Say, Hey Drishya, followed by your command.")
+            speakerManager.speak("Permission granted. Say, Hey Jarvis, followed by your command.")
         } else {
             Toast.makeText(this, "Microphone permission is required for voice control.", Toast.LENGTH_LONG).show()
             speakerManager.speak("Microphone permission denied. Speech input is disabled.")

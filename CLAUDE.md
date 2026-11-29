@@ -1,6 +1,6 @@
 # Drishya
 
-Drishya ("vision" in Hindi) is an Android assistive-navigation app for blind and low-vision users. It runs hands-free with the phone in a pocket: a wake word ("Hey Drishya"), a camera pipeline that spots obstacles, faces and text, and spoken turn-by-turn navigation both indoors and outdoors. There is no screen to fall back on, so **silent failure is the worst failure** — see "Design principles".
+Drishya ("vision" in Hindi) is an Android assistive-navigation app for blind and low-vision users. It runs hands-free with the phone in a pocket: a wake word ("Hey Jarvis"), a camera pipeline that spots obstacles, faces and text, and spoken turn-by-turn navigation both indoors and outdoors. There is no screen to fall back on, so **silent failure is the worst failure** — see "Design principles".
 
 Package `com.example.drishya` · Kotlin 2.3 · Jetpack Compose · minSdk 26 / target+compile 36 · single `:app` module · JDK 17.
 
@@ -78,7 +78,7 @@ Ships the stock COCO `yolov8n.tflite` (80 classes, 640 px) with `coco_labels.txt
 
 - **No silent failure.** A frozen process gets no camera, speech or network and reports no error; that is why the manifest requests battery-optimization exemption. Mic/TTS waits are bounded (`CAPTURE_TIMEOUT_MS`, `TTS_WAIT_CAP_MS`) so a stuck flag can never leave the app permanently deaf. Preserve those watchdogs.
 - **Say less.** The default correct answer from the announcer is "nothing". Spoken lists are capped (3 results); navigation owns the voice while active (ambient scene becomes a soft earcon).
-- **Screen taps don't trigger voice** (removed deliberately — accidental touches kept opening the mic). Voice triggers are the wake word, headset button, or volume-down long-press.
+- **Screen taps don't trigger voice** (removed deliberately — accidental touches kept opening the mic). Voice triggers are the wake word ("Hey Jarvis"), headset button, or volume-down long-press. A SAFETY interruption replays the answer/reading/guidance it cut off (`SpeechQueue.resumeAfterInterruption`).
 - **Pure logic stays pure.** `StepDetectionCore`, `AnnouncerPolicy`, `IntentClassifier`, routing and map code avoid Android imports where possible so they run as fast JVM tests. Keep new logic testable the same way.
 - **Prefer lazy init on the cold-start path** (e.g. `SpeakerManager` in `MainActivity` is `lazy`).
 
@@ -91,7 +91,7 @@ Ships the stock COCO `yolov8n.tflite` (80 classes, 640 px) with `coco_labels.txt
 
 ## Known issue: the system recogniser can't reliably hear "Drishya"
 
-The wake word runs on Android's `SpeechRecognizer` (re-armed every few seconds). Field logs (OnePlus CPH2467, Android 15, en-IN, Nov 2026) show the bare name — about one second of speech, mic open and speech detected — returned as `ERROR_NO_MATCH` in most attempts; longer sentences transcribe fine, and "hey Drishya, who is the…" lost its first words. `EXTRA_BIASING_STRINGS` with the name made it worse (0 of 10+) and was reverted. The recogniser also fails with network errors on flaky Wi-Fi. The real fix is a dedicated on-device wake-word detector (openWakeWord / microWakeWord) gating the recogniser; until then, don't spend more effort tuning recogniser extras for the name. The `WAKE:` lines in `VoiceLog` (mic opening/ready/speech/close timings) are the evidence trail.
+The wake word runs on Android's `SpeechRecognizer` (re-armed every few seconds). Field logs (OnePlus CPH2467, Android 15, en-IN, Nov 2026) show the bare name — about one second of speech, mic open and speech detected — returned as `ERROR_NO_MATCH` in most attempts; longer sentences transcribe fine, and "hey Drishya, who is the…" lost its first words. `EXTRA_BIASING_STRINGS` with the name made it worse (0 of 10+) and was reverted. The recogniser also fails with network errors on flaky Wi-Fi. Fixed by a dedicated on-device detector: `wakeword/WakeWordPipeline` (pure, tested) + `WakeWordListener` (AudioRecord + TFLite) run openWakeWord's models from `assets/wakeword/`. **The wake word is "Hey Jarvis"** (the product owner's choice; openWakeWord's pre-trained model, CC BY-NC-SA 4.0 — non-commercial, see `assets/wakeword/NOTICE.txt`). The classifier's recogniser paths (command sessions, map recording, fallback loop) match "Jarvis" too; "Drishya" no longer wakes anything. Idle listening uses no recogniser at all; the recogniser opens only after the engine fires. The `WAKE:` lines in `VoiceLog` (mic opening/ready/speech/close timings) are the evidence trail.
 
 ## Security
 

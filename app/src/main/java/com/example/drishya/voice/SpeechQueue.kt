@@ -202,6 +202,33 @@ class SpeechQueue(private val maxSize: Int = MAX_SIZE) {
     }
 
     companion object {
+        /** What is worth finishing after a hazard cut it off: things the user needs. */
+        private val RESUMABLE = setOf(
+            SpeechPriority.DIRECT_ANSWER, SpeechPriority.READING, SpeechPriority.NAVIGATION
+        )
+
+        /**
+         * The utterance to say again after [by] cut off [cut], or null.
+         *
+         * A hazard warning is right to cut in; throwing away the answer it interrupted was
+         * not (field report: an obstacle mid-answer and the answer was simply gone). Only a
+         * SAFETY interruption earns a replay — when the user's own new command cut the old
+         * answer, they've moved on — and only for what the user needs, never commentary.
+         * The copy plays from the start (TTS can't resume mid-sentence), queued at its own
+         * priority, so it follows the warning rather than racing it.
+         */
+        fun resumeAfterInterruption(cut: Utterance, by: Utterance): Utterance? {
+            if (by.priority != SpeechPriority.SAFETY || cut.priority !in RESUMABLE) return null
+            return Utterance(
+                text = cut.text,
+                priority = cut.priority,
+                ttlMs = cut.priority.defaultTtlMs,
+                dedupeKey = cut.dedupeKey,
+                interrupts = false,
+                onDone = cut.onDone
+            )
+        }
+
         /**
          * Whether [incoming] may cut off what is [playing] right now.
          *

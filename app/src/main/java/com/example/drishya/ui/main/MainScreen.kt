@@ -596,7 +596,7 @@ fun MainScreen(
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Tap mic  ·  say \"Hey Drishya\"  ·  headset button",
+                            text = "Tap mic  ·  say \"Hey Jarvis\"  ·  headset button",
                             color = Color(0xFF9BB5B0),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
@@ -699,7 +699,7 @@ private fun CameraWarmUp() {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Voice commands already work — say \"Hey Drishya\"",
+                text = "Voice commands already work — say \"Hey Jarvis\"",
                 color = Color(0xFF64748B),
                 fontSize = 12.sp
             )

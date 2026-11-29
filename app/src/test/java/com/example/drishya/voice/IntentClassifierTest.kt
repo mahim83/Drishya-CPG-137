@@ -346,7 +346,7 @@ class IntentClassifierTest {
         // Field log: "Yes?" → user says "hey Drishya" → "Sorry, say that again." → user says
         // "Drishya" → "I still didn't catch that." The command session (no wake word needed)
         // never recognised the wake word itself, so repeating it read as noise.
-        for (phrase in listOf("hey Drishya", "Drishya", "he Drishya", "hi Drishya")) {
+        for (phrase in listOf("hey Jarvis", "Jarvis", "hey Jarvis.", "hi Jarvis")) {
             assertEquals(phrase, "WAKE_WORD_ONLY", IntentClassifier.resolveToken(phrase, requireWakeWord = false))
         }
     }
@@ -355,7 +355,7 @@ class IntentClassifierTest {
     fun `a command said with the name after Yes still works`() {
         assertEquals(
             "WASHROOM",
-            IntentClassifier.resolveToken("hey Drishya take me to the washroom", requireWakeWord = false)
+            IntentClassifier.resolveToken("hey Jarvis take me to the washroom", requireWakeWord = false)
         )
     }
 
@@ -402,7 +402,7 @@ class IntentClassifierTest {
     fun `a question after the wake word reaches the assistant without the name`() {
         assertEquals(
             "${IntentClassifier.ASK_PREFIX}who won the cricket match",
-            IntentClassifier.resolveToken("hey Drishya who won the cricket match", requireWakeWord = true)
+            IntentClassifier.resolveToken("hey Jarvis who won the cricket match", requireWakeWord = true)
         )
     }
 
@@ -488,27 +488,26 @@ class IntentClassifierTest {
 
     @Test
     fun `the wake word survives the recognizer mangling it`() {
-        for (heard in listOf("hey drishya", "hey drisha", "ok drishyaa", "hey rishya")) {
+        for (heard in listOf("hey jarvis", "hey Jarvis.", "ok jarvis", "hey jarves", "hey jervis", "hi jarwis")) {
             assertTrue(heard, IntentClassifier.containsWakeWord(heard))
         }
     }
 
     @Test
-    fun `nearby names do not false-wake the app`() {
-        // Every false wake answers "Yes?" out of nowhere, which was field-reported. These
-        // are named explicitly, which is what buys the wider tolerance below.
-        for (heard in listOf("Krishna", "Trishna", "did you see Disha", "rice and dal",
-                             "Trisha called", "Nisha is here")) {
+    fun `Drishya is no longer the wake word`() {
+        // The wake word is "Hey Jarvis" (the on-device engine's model). The old name must not
+        // wake the recogniser paths either, or the two ways in would disagree.
+        assertFalse(IntentClassifier.containsWakeWord("hey drishya"))
+        assertEquals(
+            "NO_WAKE_WORD",
+            IntentClassifier.resolveToken("hey Drishya take me to the pharmacy", requireWakeWord = true)
+        )
+    }
+
+    @Test
+    fun `nearby words do not false-wake the app`() {
+        for (heard in listOf("Travis", "the harvest is good", "customer service", "a jar of jam", "Davis")) {
             assertFalse(heard, IntentClassifier.containsWakeWord(heard))
-        }
-    }
-
-    @Test
-    fun `two-character mishears of the name still wake it`() {
-        // A MISSED wake makes the app look broken; a false one costs a syllable. The
-        // recogniser mangles this name constantly, so the tolerance leans toward hearing it.
-        for (heard in listOf("hey drushya", "hey darshya", "ok dhrishya", "hey drishyam")) {
-            assertTrue(heard, IntentClassifier.containsWakeWord(heard))
         }
     }
 
@@ -516,7 +515,7 @@ class IntentClassifierTest {
     fun `the command after the wake word is what gets classified`() {
         assertEquals(
             "${IntentClassifier.PLACE_QUERY_PREFIX}Apollo Pharmacy",
-            IntentClassifier.resolveToken("hey Drishya take me to Apollo Pharmacy", requireWakeWord = true)
+            IntentClassifier.resolveToken("hey Jarvis take me to Apollo Pharmacy", requireWakeWord = true)
         )
     }
 
@@ -524,11 +523,11 @@ class IntentClassifierTest {
     fun `the wake word alone asks what the user wants`() {
         assertEquals(
             "WAKE_WORD_ONLY",
-            IntentClassifier.resolveToken("hey Drishya", requireWakeWord = true)
+            IntentClassifier.resolveToken("hey Jarvis", requireWakeWord = true)
         )
         assertEquals(
             "WAKE_WORD_ONLY",
-            IntentClassifier.resolveToken("hey Drishya please", requireWakeWord = true)
+            IntentClassifier.resolveToken("hey Jarvis please", requireWakeWord = true)
         )
     }
 
@@ -557,12 +556,7 @@ class IntentClassifierTest {
 
     @Test
     fun `a greeting plus a mangled name is answered rather than ignored`() {
-        // Each of these failed the strict gate and produced NO_WAKE_WORD — the app heard
-        // the user call it and said nothing back, which reads as "it stopped working".
-        for (phrase in listOf(
-            "hey drishyaa", "hey dhrishya", "hello drishiya",
-            "ok drishyam", "hey brishya"
-        )) {
+        for (phrase in listOf("hey jarvish", "hello jaarvis", "ok jarviss")) {
             assertNotEquals(
                 "$phrase should be answered",
                 "NO_WAKE_WORD",
@@ -573,30 +567,12 @@ class IntentClassifierTest {
 
     @Test
     fun `a greeting to somebody else is still ignored`() {
-        // The looser tier is what buys the extra tolerance, so it must not answer at names
-        // that merely rhyme. A false "Yes?" mid-conversation is its own kind of broken.
-        // NOTE: "drishti" is deliberately absent. It carries the literal substring "DRISH",
-        // so containsWakeWord accepts it before the exclusion list is ever consulted — the
-        // list only governs words that do NOT contain the name's stable middle. Waking on
-        // it is the safe direction here, so this documents the behaviour rather than
-        // fighting it.
-        for (phrase in listOf(
-            "hey krishna", "hey priya", "hi disha", "hey trisha",
-            "hello nisha", "hey divya", "hey marsha"
-        )) {
+        for (phrase in listOf("hey travis", "hey davis", "hello marvin", "hey harvey", "hey drishya")) {
             assertEquals(
                 "$phrase must not wake",
                 "NO_WAKE_WORD",
                 IntentClassifier.resolveToken(phrase, requireWakeWord = true)
             )
         }
-    }
-
-    @Test
-    fun `a bare mangled name without a greeting keeps the strict tolerance`() {
-        // No greeting means no evidence the phone was being addressed, so the wide
-        // tolerance must not apply — otherwise nearby talk wakes it constantly.
-        assertFalse(IntentClassifier.looksLikeWakeAttempt("brishya"))
-        assertTrue(IntentClassifier.looksLikeWakeAttempt("hey brishya"))
     }
 }
