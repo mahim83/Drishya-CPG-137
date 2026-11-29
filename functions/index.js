@@ -277,6 +277,10 @@ exports.describeScene = onCall(
     timeoutSeconds: 45, // the app waits 30 s; a blind user standing still won't wait longer
     memory: "256MiB",
     maxInstances: 10,
+    // Set to 1 to keep one instance warm: a cold start adds 2-4 s to the first "what's in
+    // front of me" after a quiet spell. Costs a small idle fee, so it's off until the
+    // project owner opts in (deploying it needs `firebase deploy --force`).
+    minInstances: 0,
   },
   async (request) => {
     const uid = request.auth?.uid;
@@ -284,9 +288,12 @@ exports.describeScene = onCall(
       throw new HttpsError("unauthenticated", "Sign in to describe a scene.");
     }
     const { imageBase64, mimeType } = readImage(request.data);
-    await consumeDailyQuota("scene_quota", uid, DAILY_SCENE_LIMIT, "scene description");
 
-    const description = await callOpenAi(
+    // The quota transaction and the model call run side by side: the quota write is a
+    // Firestore round trip that would otherwise sit in front of every description. If the
+    // quota turns out to be spent, the description is discarded and the error is thrown.
+    const quota = consumeDailyQuota("scene_quota", uid, DAILY_SCENE_LIMIT, "scene description");
+    const describe = callOpenAi(
       {
         model: VISION_MODEL,
         messages: [
@@ -294,15 +301,21 @@ exports.describeScene = onCall(
             role: "user",
             content: [
               { type: "text", text: SCENE_PROMPT },
-              { type: "image_url", image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
+              {
+                type: "image_url",
+                // "low" = the model reads a 512 px version: far fewer image tokens, so a
+                // much faster reply. Scene layout survives; fine print is READ_TEXT's job.
+                image_url: { url: `data:${mimeType};base64,${imageBase64}`, detail: "low" },
+              },
             ],
           },
         ],
         temperature: 0.3,
-        max_tokens: 250, // 2-4 spoken sentences; a cap keeps replies (and the bill) short
+        max_tokens: 180, // 2-4 spoken sentences; fewer tokens to generate = sooner answer
       },
       35_000
     );
+    const [, description] = await Promise.all([quota, describe]);
     return { description };
   }
 );

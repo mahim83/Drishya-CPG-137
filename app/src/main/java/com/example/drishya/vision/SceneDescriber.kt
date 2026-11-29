@@ -84,6 +84,7 @@ class SceneDescriber {
         const val FUNCTIONS_REGION = "us-central1"
         /** The user is standing still waiting; past this, say so rather than hang. */
         const val CALL_TIMEOUT_SECONDS = 30L
-        const val JPEG_QUALITY = 80
+        /** Plenty for a scene; every kilobyte saved is upload time on mobile data. */
+        const val JPEG_QUALITY = 75
     }
 }

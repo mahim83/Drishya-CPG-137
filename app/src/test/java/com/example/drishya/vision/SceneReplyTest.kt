@@ -13,13 +13,14 @@ class SceneReplyTest {
 
     @Test
     fun `large camera frames are scaled down for upload, keeping their shape`() {
-        assertEquals(1024 to 768, SceneReply.uploadSize(4000, 3000))
-        assertEquals(576 to 1024, SceneReply.uploadSize(1080, 1920))
+        // 768 px on the long side: what "low detail" vision needs, and quick to upload.
+        assertEquals(768 to 576, SceneReply.uploadSize(4000, 3000))
+        assertEquals(432 to 768, SceneReply.uploadSize(1080, 1920))
     }
 
     @Test
     fun `small frames are sent as they are`() {
-        assertEquals(800 to 600, SceneReply.uploadSize(800, 600))
+        assertEquals(640 to 480, SceneReply.uploadSize(640, 480))
     }
 
     @Test

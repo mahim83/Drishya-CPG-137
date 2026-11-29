@@ -9,9 +9,12 @@ import kotlin.math.roundToInt
  */
 object SceneReply {
 
-    /** Longest side of the uploaded frame. Enough detail to describe a scene, small enough
-     * to upload in a second on a street-corner connection. */
-    const val UPLOAD_MAX_PX = 1024
+    /**
+     * Longest side of the uploaded frame. The server asks the model for "low detail"
+     * vision, which works from a 512 px image anyway — so 768 px loses nothing the model
+     * would use, and uploads in a fraction of the time on a street-corner connection.
+     */
+    const val UPLOAD_MAX_PX = 768
 
     /** About 30 seconds of speech. A scene description longer than that stops being heard. */
     const val MAX_SPOKEN_CHARS = 450
