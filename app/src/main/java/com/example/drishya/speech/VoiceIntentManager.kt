@@ -196,7 +196,9 @@ class VoiceIntentManager(private val context: Context) {
      */
     private fun isSafeToActOnPartial(token: String): Boolean =
         token != IntentClassifier.NAVIGATE_NO_TARGET &&
-            !token.startsWith(IntentClassifier.PLACE_QUERY_PREFIX)
+            !token.startsWith(IntentClassifier.PLACE_QUERY_PREFIX) &&
+            // A question is free-form too: "who won the match" settles before "…yesterday".
+            !token.startsWith(IntentClassifier.ASK_PREFIX)
 
     // Watchdog: if the recogniser never delivers a result or error (a known Android failure
     // mode), force-recover so the app doesn't stay deaf until restart.
@@ -329,6 +331,14 @@ class VoiceIntentManager(private val context: Context) {
 
             val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                // ── Teach the recogniser the name ──
+                // Field log: six one-second utterances in a row, mic open and speech
+                // detected, every one returned "no match" — "Drishya" is not a dictionary
+                // word, and said on its own the recogniser could not write it down at all.
+                // Android 13+ lets an app bias recognition toward given phrases.
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, BIASING_PHRASES)
+                }
                 // en-IN, not en-US: Google ships a dedicated Indian-English acoustic model,
                 // and against the US one this user's speech came back transcribed as Hindi,
                 // so commands never matched anything.
@@ -540,6 +550,13 @@ class VoiceIntentManager(private val context: Context) {
         const val PICK_RESULT_PREFIX = IntentClassifier.PICK_RESULT_PREFIX
 
         private const val WATCHDOG_TIMEOUT_MS = 12_000L
+
+        /** Phrases the recogniser is nudged toward (EXTRA_BIASING_STRINGS, Android 13+). */
+        private val BIASING_PHRASES = arrayListOf(
+            "Drishya", "Hey Drishya", "Hi Drishya", "Ok Drishya",
+            "take me to", "where am I", "what is in front of me", "describe the scene",
+            "read this", "how far", "next turn", "stop navigation", "repeat"
+        )
 
         /** Indian English: the model that actually matches this user's speech. */
         private const val RECOGNIZER_LOCALE = "en-IN"

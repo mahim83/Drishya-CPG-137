@@ -339,6 +339,73 @@ class IntentClassifierTest {
         assertTrue(IntentClassifier.COMMAND_TOKENS.contains("DESCRIBE_SCENE"))
     }
 
+    // ── The name, said again after "Yes?" ──
+
+    @Test
+    fun `saying the name again after Yes is the name, not gibberish`() {
+        // Field log: "Yes?" → user says "hey Drishya" → "Sorry, say that again." → user says
+        // "Drishya" → "I still didn't catch that." The command session (no wake word needed)
+        // never recognised the wake word itself, so repeating it read as noise.
+        for (phrase in listOf("hey Drishya", "Drishya", "he Drishya", "hi Drishya")) {
+            assertEquals(phrase, "WAKE_WORD_ONLY", IntentClassifier.resolveToken(phrase, requireWakeWord = false))
+        }
+    }
+
+    @Test
+    fun `a command said with the name after Yes still works`() {
+        assertEquals(
+            "WASHROOM",
+            IntentClassifier.resolveToken("hey Drishya take me to the washroom", requireWakeWord = false)
+        )
+    }
+
+    // ── The general assistant ──
+
+    @Test
+    fun `general questions go to the assistant with their own wording`() {
+        for (q in listOf(
+            "Who is the Prime Minister of India",
+            "what is the news today",
+            "tell me a joke",
+            "explain how vaccines work",
+            "how many people live in Mumbai",
+            "who won the cricket match yesterday"
+        )) {
+            assertEquals(q, "${IntentClassifier.ASK_PREFIX}$q", classify(q))
+        }
+    }
+
+    @Test
+    fun `questions about the user's surroundings and route stay commands`() {
+        assertEquals("WHO_IS_THERE", classify("who is in front of me"))
+        assertEquals("WHO_IS_THERE", classify("who's there"))
+        assertEquals("WHO_IS_THERE", classify("who is coming"))
+        assertEquals("WHERE_AM_I", classify("where am I"))
+        assertEquals("HOW_FAR", classify("how far is it"))
+        assertEquals("WHAT_IS_IN_FRONT", classify("what is in front of me"))
+        assertEquals("READ_TEXT", classify("what does this say"))
+        assertTrue(classify("take me to the pharmacy").startsWith(IntentClassifier.PLACE_QUERY_PREFIX))
+    }
+
+    @Test
+    fun `statements and noise are still not questions`() {
+        assertEquals("UNKNOWN", classify("my friend is here"))
+        assertEquals(IntentClassifier.UNKNOWN, classify("mumble mumble"))
+    }
+
+    @Test
+    fun `an assistant question is never mistaken for a destination`() {
+        assertFalse(IntentClassifier.isDestination("${IntentClassifier.ASK_PREFIX}tell me a joke"))
+    }
+
+    @Test
+    fun `a question after the wake word reaches the assistant without the name`() {
+        assertEquals(
+            "${IntentClassifier.ASK_PREFIX}who won the cricket match",
+            IntentClassifier.resolveToken("hey Drishya who won the cricket match", requireWakeWord = true)
+        )
+    }
+
     @Test
     fun `rooms are matched before the broad exit words`() {
         // "route to washroom" used to match EXIT, because "route" contains "out".

@@ -319,3 +319,116 @@ exports.describeScene = onCall(
     return { description };
   }
 );
+
+// ── General assistant ───────────────────────────────────────────────────────────────────
+
+/** Per-user ceiling on assistant questions per UTC day. */
+const DAILY_ASSISTANT_LIMIT = 200;
+const MAX_QUESTION_CHARS = 500;
+const MAX_HISTORY_TURNS = 6;
+const MAX_HISTORY_CHARS = 600;
+
+/**
+ * Server-owned instructions, for the same reason as the other prompts: this endpoint can
+ * only ever be a spoken assistant for Drishya's users, never a general proxy.
+ */
+function assistantInstructions() {
+  const today = new Date().toLocaleDateString("en-IN", {
+    timeZone: "Asia/Kolkata", weekday: "long", year: "numeric", month: "long", day: "numeric",
+  });
+  return `You are Drishya, a friendly voice assistant for a blind or low-vision person in India. Today is ${today}.
+Your answer is spoken aloud by text-to-speech, so: answer in 1 to 3 short sentences of plain, simple English. No lists, no markdown, no links, no emojis, no reading out URLs or sources.
+For news, weather, sports scores, prices, schedules or anything that depends on today's date, use web search, and mention the date or time the information is from. For general knowledge, explanations, advice and conversation, answer directly without searching.
+Never invent facts. If you are not sure, say so briefly.
+If someone describes an emergency or danger, tell them to call 112 right away.
+If asked to navigate, read text, or describe what is in front of them, tell them to say "Hey Drishya, take me to..." , "Hey Drishya, read this" or "Hey Drishya, what's in front of me".`;
+}
+
+/** Calls the OpenAI Responses API and returns the assistant's output text. */
+async function callOpenAiResponses(body, timeoutMs) {
+  let response;
+  try {
+    response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${OPENAI_API_KEY.value()}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    console.warn("OpenAI request failed", e?.message);
+    throw new HttpsError("unavailable", "The AI service did not respond.");
+  }
+  if (response.status === 429) {
+    throw new HttpsError("resource-exhausted", "AI rate limit or quota reached.");
+  }
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).slice(0, 300);
+    console.warn(`OpenAI HTTP ${response.status}: ${detail}`);
+    if (response.status >= 500) {
+      throw new HttpsError("unavailable", `AI service error (HTTP ${response.status}).`);
+    }
+    throw new HttpsError("internal", `AI request rejected (HTTP ${response.status}).`);
+  }
+  const json = await response.json().catch(() => null);
+  const parts = [];
+  for (const item of json?.output ?? []) {
+    if (item.type !== "message") continue;
+    for (const c of item.content ?? []) {
+      if (c.type === "output_text" && c.text) parts.push(c.text);
+    }
+  }
+  return parts.join(" ").trim();
+}
+
+/**
+ * Answers a spoken general question ("what's the news today", "explain diabetes").
+ *
+ * Input:  { question: string, history?: [{ role: "user"|"assistant", text: string }] }
+ * Output: { answer: string }
+ */
+exports.askAssistant = onCall(
+  {
+    region: "us-central1",
+    cors: true,
+    secrets: [OPENAI_API_KEY],
+    timeoutSeconds: 45,
+    memory: "256MiB",
+    maxInstances: 10,
+  },
+  async (request) => {
+    const uid = request.auth?.uid;
+    if (!uid) {
+      throw new HttpsError("unauthenticated", "Sign in to ask a question.");
+    }
+    const question = String(request.data?.question ?? "").trim().slice(0, MAX_QUESTION_CHARS);
+    if (!question) {
+      throw new HttpsError("invalid-argument", "No question was asked.");
+    }
+    const rawHistory = Array.isArray(request.data?.history) ? request.data.history : [];
+    const history = rawHistory
+      .slice(-MAX_HISTORY_TURNS)
+      .filter((t) => t && (t.role === "user" || t.role === "assistant") && t.text)
+      .map((t) => ({ role: t.role, content: String(t.text).slice(0, MAX_HISTORY_CHARS) }));
+
+    // Quota and model in parallel, as for scenes: the Firestore write shouldn't add latency.
+    const quota = consumeDailyQuota("assistant_quota", uid, DAILY_ASSISTANT_LIMIT, "question");
+    const ask = callOpenAiResponses(
+      {
+        model: VISION_MODEL,
+        instructions: assistantInstructions(),
+        input: [...history, { role: "user", content: question }],
+        // The model decides when to search: news and live facts do, general knowledge
+        // doesn't — which keeps ordinary answers to a couple of seconds.
+        tools: [{ type: "web_search", user_location: { type: "approximate", country: "IN" } }],
+        max_output_tokens: 220,
+        temperature: 0.4,
+      },
+      40_000
+    );
+    const [, answer] = await Promise.all([quota, ask]);
+    return { answer };
+  }
+);

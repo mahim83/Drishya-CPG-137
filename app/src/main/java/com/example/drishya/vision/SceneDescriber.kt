@@ -2,7 +2,6 @@ package com.example.drishya.vision
 
 import android.graphics.Bitmap
 import android.util.Log
-import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.functions.FirebaseFunctions
 import com.google.firebase.functions.FirebaseFunctionsException
 import java.io.ByteArrayOutputStream
@@ -29,19 +28,12 @@ class SceneDescriber {
 
     /** Describes [frame]. Does not recycle it — the caller owns the bitmap. */
     suspend fun describe(frame: Bitmap): Result {
+        // Guests get an anonymous identity on first use; asking what's in front of you must
+        // not depend on having made an account (see FirebaseSession).
+        if (!com.example.drishya.core.FirebaseSession.ensureSignedIn()) {
+            return Result.Failure(SceneReply.Reason.NOT_SIGNED_IN)
+        }
         val callable = try {
-            // Both getInstance calls throw if Firebase never initialised (offline/mock mode,
-            // missing google-services.json) — a "can't sign in" situation, not a crash.
-            //
-            // Guests are not signed in to Firebase at all ("continue as guest" only sets a
-            // local flag), yet the function needs a caller identity for its daily cap. So a
-            // guest is signed in anonymously here, on first use — the same anonymous sign-in
-            // phone login already relies on. Asking what's in front of you must not depend
-            // on having made an account.
-            val auth = FirebaseAuth.getInstance()
-            if (auth.currentUser == null && !signInAnonymously(auth)) {
-                return Result.Failure(SceneReply.Reason.NOT_SIGNED_IN)
-            }
             FirebaseFunctions.getInstance(FUNCTIONS_REGION)
                 .getHttpsCallable(FUNCTION_NAME)
                 .withTimeout(CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -70,16 +62,6 @@ class SceneDescriber {
             }
         }
     }
-
-    /** True once an anonymous Firebase user exists. Offline/disabled → false, never throws. */
-    private suspend fun signInAnonymously(auth: FirebaseAuth): Boolean =
-        suspendCancellableCoroutine { cont ->
-            auth.signInAnonymously().addOnCompleteListener { task ->
-                if (!task.isSuccessful) Log.w(TAG, "Anonymous sign-in failed: ${task.exception?.message}")
-                else Log.i(TAG, "Signed in anonymously for scene description")
-                if (cont.isActive) cont.resume(task.isSuccessful)
-            }
-        }
 
     /** Scales to at most [SceneReply.UPLOAD_MAX_PX] on the long side and JPEG-encodes. */
     private fun encode(frame: Bitmap): String {

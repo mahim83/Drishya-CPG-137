@@ -66,6 +66,11 @@ class NavigationForegroundService : LifecycleService() {
     /** Cloud OCR for on-demand "read this" requests (see handleReadText). */
     private val cloudVisionOcr = com.example.drishya.vision.CloudVisionOcr()
     private val sceneDescriber = com.example.drishya.vision.SceneDescriber()
+    private val assistantClient = com.example.drishya.assistant.AssistantClient()
+    /** The last few questions and answers, so a follow-up makes sense. */
+    private val assistantMemory = com.example.drishya.assistant.AssistantReply.Memory()
+    @Volatile
+    private var assistantInFlight = false
 
     /** A scene description is being fetched; a second ask is answered, not doubled. */
     @Volatile
@@ -152,6 +157,9 @@ class NavigationForegroundService : LifecycleService() {
 
     /** How long a read may take before the user is told it is still working. */
     private val SLOW_READ_NOTICE_MS = 2_500L
+
+    /** Most answers land in ~2 s; web-searched ones in ~8 s. Reassure only past this. */
+    private val SLOW_ASSISTANT_NOTICE_MS = 2_500L
 
     /** A scene description takes 2–6 s; only reassure if it's on the slow end. */
     private val SLOW_SCENE_NOTICE_MS = 5_000L
@@ -961,6 +969,14 @@ class NavigationForegroundService : LifecycleService() {
             return
         }
 
+        // A general question for the AI assistant — news, facts, explanations, anything.
+        if (classifiedToken.startsWith(com.example.drishya.voice.IntentClassifier.ASK_PREFIX)) {
+            handleAssistantQuestion(
+                classifiedToken.removePrefix(com.example.drishya.voice.IntentClassifier.ASK_PREFIX)
+            )
+            return
+        }
+
         val response: String = when (classifiedToken) {
             "EXIT" -> {
                 // Route to the exit the MAP knows about. This previously invented a
@@ -1751,6 +1767,58 @@ class NavigationForegroundService : LifecycleService() {
             speakerManager.cancelQueuedByKey("scene_slow")
             firebaseManager.addLog(type = "SCENE_DESCRIPTION", description = reply.take(120))
             answer(reply, SpeechPriority.READING)
+            goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
+        }
+    }
+
+    /**
+     * Answers a general question through the assistant. Silent while it thinks — unless it
+     * takes a while, then one "One moment." — and answered on the direct-answer lane.
+     */
+    private fun handleAssistantQuestion(question: String) {
+        if (assistantInFlight) {
+            answer("Still thinking about your last question. One moment.")
+            return
+        }
+        assistantInFlight = true
+        VoiceLog.record(VoiceLog.Stage.API, "assistant question: ${question.take(80)}")
+        val startedAt = System.currentTimeMillis()
+
+        lifecycleScope.launch {
+            delay(SLOW_ASSISTANT_NOTICE_MS)
+            if (assistantInFlight) {
+                speakerManager.queueSpeech(
+                    "One moment.",
+                    SpeechPriority.DIRECT_ANSWER,
+                    dedupeKey = "assistant_slow"
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            val reply = try {
+                when (val r = assistantClient.ask(question, assistantMemory.history())) {
+                    is com.example.drishya.assistant.AssistantClient.Result.Success -> {
+                        assistantMemory.add(question, r.answer)
+                        r.answer
+                    }
+                    is com.example.drishya.assistant.AssistantClient.Result.Failure ->
+                        com.example.drishya.assistant.AssistantReply.failure(r.reason)
+                }
+            } catch (e: Exception) {
+                Log.w("NavService", "Assistant threw: ${e.message}")
+                com.example.drishya.assistant.AssistantReply.failure(
+                    com.example.drishya.assistant.AssistantReply.Reason.FAILED
+                )
+            }
+            assistantInFlight = false
+            speakerManager.cancelQueuedByKey("assistant_slow")
+            VoiceLog.record(
+                VoiceLog.Stage.API,
+                "assistant answered in ${System.currentTimeMillis() - startedAt}ms"
+            )
+            firebaseManager.addLog(type = "ASSISTANT", description = question.take(80))
+            answer(reply, SpeechPriority.DIRECT_ANSWER)
             goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
         }
     }

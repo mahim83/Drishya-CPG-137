@@ -37,6 +37,9 @@ object IntentClassifier {
     /** Nothing matched. */
     const val UNKNOWN = "UNKNOWN"
 
+    /** A general question for the AI assistant; the payload is the question as spoken. */
+    const val ASK_PREFIX = "ASK:"
+
     /** Results meaning "nothing usable yet" — worth retrying against other ASR hypotheses. */
     val UNRESOLVED_TOKENS = setOf(UNKNOWN, "NO_WAKE_WORD", "NO_INPUT")
 
@@ -169,7 +172,17 @@ object IntentClassifier {
         state: ConversationState = ConversationState.IDLE,
         destinationResolver: ((String) -> String?)? = null
     ): String {
-        if (!requireWakeWord) return classifyInState(rawText, state, destinationResolver)
+        if (!requireWakeWord) {
+            // A command session (after "Yes?" or a button press) does not NEED the name —
+            // but people say it anyway, especially when unsure they were heard. Read as
+            // noise, a repeated "hey Drishya" got "Sorry, say that again" (field log).
+            if (containsWakeWord(rawText)) {
+                val rest = stripWakeWord(rawText)
+                if (rest.isBlank()) return "WAKE_WORD_ONLY"
+                return classifyInState(rest, state, destinationResolver)
+            }
+            return classifyInState(rawText, state, destinationResolver)
+        }
 
         if (!containsWakeWord(rawText)) {
             if (mappingMode) {
@@ -280,6 +293,7 @@ object IntentClassifier {
      */
     fun isDestination(token: String): Boolean {
         if (token.startsWith(PLACE_QUERY_PREFIX)) return true
+        if (token.startsWith(ASK_PREFIX)) return false
         if (token.startsWith(MARK_PLACE_PREFIX) || token.startsWith(PICK_RESULT_PREFIX)) return false
         return token !in COMMAND_TOKENS
     }
@@ -436,6 +450,11 @@ object IntentClassifier {
         ) {
             return NAVIGATE_NO_TARGET
         }
+
+        // Nothing above claimed it. A question of three words or more is for the assistant:
+        // "who won the match", "what's the news today", "tell me a joke".
+        val words = upper.split(' ').count { it.isNotBlank() }
+        if (words >= 3 && QUESTION_PATTERN.containsMatchIn(upper)) return "$ASK_PREFIX${text.trim()}"
 
         return UNKNOWN
     }
@@ -732,7 +751,25 @@ object IntentClassifier {
         "\\b(REPEAT|AGAIN|SAY THAT AGAIN|WHAT DID YOU SAY|COME AGAIN|PARDON)\\b"
     )
 
-    private val WHO_PATTERN = Regex("\\bWHO('?S)?\\b")
+    /**
+     * "Who is HERE" — a face question about the user's surroundings. Narrowed from any
+     * "who": with a general assistant, "who is the prime minister" is a question for it,
+     * not a request to look for faces.
+     */
+    private val WHO_PATTERN = Regex(
+        "\\bWHO('?S| IS| ARE)?\\s+(THERE|HERE|AROUND|IN FRONT|NEAR|NEARBY|AHEAD|COMING|APPROACHING" +
+            "|WITH ME|BESIDE ME|NEXT TO ME|THIS|THAT|IN THE ROOM)\\b|^WHO('?S)?\\s*\\??$"
+    )
+
+    /**
+     * Shaped like a question (or a request for knowledge) and long enough to be one. Checked
+     * LAST, after every command and destination, so "where am I" / "how far" / "where is the
+     * washroom" keep their meaning and only what nothing else claimed goes to the assistant.
+     */
+    private val QUESTION_PATTERN = Regex(
+        "^(WHAT|WHAT'?S|WHO|WHO'?S|WHOSE|WHEN|WHERE|WHERE'?S|WHY|HOW|HOW'?S|WHICH|IS|ARE|CAN|COULD" +
+            "|DO|DOES|DID|WILL|WOULD|SHOULD|TELL ME|EXPLAIN|DEFINE|ASK|SEARCH|GIVE ME|I WANT TO KNOW)\\b"
+    )
 
     /**
      * "How far is it?" — about progress along the route.
