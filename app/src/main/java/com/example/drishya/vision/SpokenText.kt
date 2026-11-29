@@ -110,6 +110,30 @@ object SpokenText {
     fun containsDevanagari(text: String): Boolean =
         text.any { it.code in 0x0900..0x097F }
 
+    /**
+     * Whether the Hindi voice should read [text]: at least as much Devanagari as Latin.
+     *
+     * Switching on ANY Devanagari was the field bug: an English milk label with one Hindi
+     * word went to a Hindi voice that wasn't installed, failed twice, and nothing was heard.
+     */
+    fun mostlyDevanagari(text: String): Boolean {
+        val dev = text.count { it.code in 0x0900..0x097F && it.isLetter() }
+        val latin = text.count { it in 'A'..'Z' || it in 'a'..'z' }
+        return dev > 0 && dev >= latin
+    }
+
+    /** [text] with its Devanagari removed, for the English voice. "" if nothing is left. */
+    fun withoutDevanagari(text: String): String {
+        val cleaned = text
+            .replace(Regex("""[ऀ-ॿ]+"""), " ")
+            .replace(Regex("""\s+([.,!?;:])"""), "$1")
+            .replace(Regex("""([.,!?;:])[.,!?;:\s]*(?=[.,!?;:])"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .trimStart('.', ',', '!', '?', ';', ':', ' ')
+        return if (cleaned.any { it.isLetterOrDigit() }) cleaned else ""
+    }
+
     /** Removes rules, bullets and box-drawing that carry nothing when spoken. */
     private fun stripDecoration(line: String): String {
         val cleaned = line

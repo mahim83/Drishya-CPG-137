@@ -359,6 +359,32 @@ class IntentClassifierTest {
         )
     }
 
+    // ── Describing the scene only when asked ──
+
+    @Test
+    fun `conversation that merely mentions detecting or objects does not describe the scene`() {
+        // Field log, 29 Nov: both of these were overheard during a command session and each
+        // started a full AI scene description nobody asked for.
+        for (heard in listOf(
+            "ise bol kya Agar Ham Kuchh yah bol raha hun reply de raha hun aur bich Mein Kuchh book detect Ho Jaaye",
+            "object detection",
+            "description bhi chal raha hai",
+            "the car ahead of us was slow yesterday and we were late for the meeting",
+            "I kept the object in front of the door last night"
+        )) {
+            val token = classify(heard)
+            assertFalse(heard, token == "WHAT_IS_IN_FRONT" || token == "DESCRIBE_SCENE")
+        }
+    }
+
+    @Test
+    fun `real requests about what is ahead still work`() {
+        for (asked in listOf("what is in front of me", "what's in front", "what's ahead", "what is ahead of me",
+                "any obstacles ahead", "is there anything in front of me")) {
+            assertEquals(asked, "WHAT_IS_IN_FRONT", classify(asked))
+        }
+    }
+
     // ── The general assistant ──
 
     @Test

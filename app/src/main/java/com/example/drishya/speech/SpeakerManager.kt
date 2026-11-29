@@ -392,22 +392,23 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
         // Read text can come back in Hindi (Cloud Vision is given a Devanagari hint), and an
         // English voice handed Devanagari either spells it out or says nothing at all. Pick
         // the voice from the SCRIPT rather than assuming the app's language.
-        selectVoiceFor(utterance.text)
+        // The retry of a failed utterance always uses the English voice (see textForVoice).
+        val spoken = textForVoice(utterance.text, forceEnglish = retriedUtterance === utterance)
 
         VoiceLog.record(
             VoiceLog.Stage.SPOKEN,
-            "start ${utterance.priority.name}: ${utterance.text.take(80)}"
+            "start ${utterance.priority.name}: ${spoken.take(80)}"
         )
 
         // QUEUE_FLUSH is safe here precisely because this class hands the engine one
         // utterance at a time — there is never anything of ours in the engine to flush.
-        val result = engine.speak(utterance.text, TextToSpeech.QUEUE_FLUSH, null, id)
+        val result = engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, id)
         if (result != TextToSpeech.SUCCESS) {
             VoiceLog.record(VoiceLog.Stage.FAILURE, "engine.speak returned $result")
             completeUtterance(id, failed = true)
             return
         }
-        armWatchdog(utterance.text)
+        armWatchdog(spoken)
     }
 
     /**
@@ -517,19 +518,36 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
 
     // ── Voice selection ─────────────────────────────────────────────────────────────
 
-    private fun selectVoiceFor(text: String) {
-        val wanted = if (com.example.drishya.vision.SpokenText.containsDevanagari(text)) {
-            HINDI_LOCALE
-        } else {
-            ENGLISH_LOCALE
+    /**
+     * Picks the voice for [text] and returns what that voice should actually say.
+     *
+     * Mostly-Hindi text gets the Hindi voice. Anything else — including an English label
+     * with a Hindi word on it — gets the English voice with the Devanagari removed, because
+     * the English voice can't pronounce it and switching the whole sentence to Hindi went
+     * silent when no Hindi voice was installed (field log). [forceEnglish] is the retry
+     * after a Hindi attempt failed: never fail the same way twice.
+     */
+    private fun textForVoice(text: String, forceEnglish: Boolean): String {
+        val spokenText = com.example.drishya.vision.SpokenText
+        if (!forceEnglish && spokenText.mostlyDevanagari(text) && useLocale(HINDI_LOCALE)) return text
+        useLocale(ENGLISH_LOCALE)
+        if (!spokenText.containsDevanagari(text)) return text
+        return spokenText.withoutDevanagari(text).ifBlank {
+            "This text is in Hindi, and this phone doesn't have a Hindi voice installed."
         }
-        if (wanted == activeLocale) return
-        if (setEngineLanguage(wanted) >= 0) {
-            activeLocale = wanted
-        } else if (wanted == HINDI_LOCALE && !warnedMissingHindi) {
+    }
+
+    private fun useLocale(locale: Locale): Boolean {
+        if (locale == activeLocale) return true
+        if (setEngineLanguage(locale) >= 0) {
+            activeLocale = locale
+            return true
+        }
+        if (locale == HINDI_LOCALE && !warnedMissingHindi) {
             warnedMissingHindi = true
-            Log.w(TAG, "No Hindi voice installed — Devanagari text can't be read aloud")
+            Log.w(TAG, "No Hindi voice installed — reading Hindi text with the English voice")
         }
+        return false
     }
 
     private fun setEngineLanguage(locale: Locale): Int =

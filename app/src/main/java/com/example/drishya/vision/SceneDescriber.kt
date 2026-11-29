@@ -26,8 +26,15 @@ class SceneDescriber {
         data class Failure(val reason: SceneReply.Reason) : Result()
     }
 
-    /** Describes [frame]. Does not recycle it — the caller owns the bitmap. */
-    suspend fun describe(frame: Bitmap): Result {
+    /** SCENE: describe what's in front. READ: read the text on it, in reading order. */
+    enum class Mode(val wire: String, val uploadPx: Int) {
+        SCENE("scene", SceneReply.UPLOAD_MAX_PX),
+        // Text needs detail: the server asks for high-detail vision, so send more pixels.
+        READ("read", 1280)
+    }
+
+    /** Describes (or reads) [frame]. Does not recycle it — the caller owns the bitmap. */
+    suspend fun describe(frame: Bitmap, mode: Mode = Mode.SCENE): Result {
         // Guests get an anonymous identity on first use; asking what's in front of you must
         // not depend on having made an account (see FirebaseSession).
         if (!com.example.drishya.core.FirebaseSession.ensureSignedIn()) {
@@ -43,8 +50,9 @@ class SceneDescriber {
         }
 
         val payload = hashMapOf(
-            "imageBase64" to encode(frame),
-            "mimeType" to "image/jpeg"
+            "imageBase64" to encode(frame, mode.uploadPx),
+            "mimeType" to "image/jpeg",
+            "mode" to mode.wire
         )
         return suspendCancellableCoroutine { cont ->
             callable.call(payload).addOnCompleteListener { task ->
@@ -64,8 +72,8 @@ class SceneDescriber {
     }
 
     /** Scales to at most [SceneReply.UPLOAD_MAX_PX] on the long side and JPEG-encodes. */
-    private fun encode(frame: Bitmap): String {
-        val (w, h) = SceneReply.uploadSize(frame.width, frame.height)
+    private fun encode(frame: Bitmap, maxPx: Int): String {
+        val (w, h) = SceneReply.uploadSize(frame.width, frame.height, maxPx)
         val scaled = if (w == frame.width && h == frame.height) frame
         else Bitmap.createScaledBitmap(frame, w, h, true)
         val bytes = ByteArrayOutputStream().use { out ->

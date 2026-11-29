@@ -1918,6 +1918,30 @@ class NavigationForegroundService : LifecycleService() {
 
     /** Runs cloud OCR on [frame], falling back to the most recent on-device reading. */
     private suspend fun readFrame(frame: android.graphics.Bitmap?) {
+        // ── AI reading first ──
+        // Raw OCR reads every fragment, misreads included ("Amu. GOLD. MILICY MILK …
+        // aresz. Sout So" — field log). The AI reads the photo the way a sighted helper
+        // would: what matters, in order. Raw OCR stays as the offline fallback below.
+        if (frame != null) {
+            val ai = try {
+                sceneDescriber.describe(frame, com.example.drishya.vision.SceneDescriber.Mode.READ)
+            } catch (e: Exception) {
+                Log.w("NavService", "AI reading threw: ${e.message}")
+                null
+            }
+            if (ai is com.example.drishya.vision.SceneDescriber.Result.Success) {
+                if (!frame.isRecycled) frame.recycle()
+                readTextInFlight = false
+                speakerManager.cancelQueuedByKey("ocr_slow")
+                VoiceLog.record(VoiceLog.Stage.API, "OCR via AI reading")
+                firebaseManager.addLog(type = "TEXT_READING", description = "Read via AI: ${ai.description.take(120)}")
+                answer(ai.description, SpeechPriority.READING)
+                goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
+                return
+            }
+            VoiceLog.record(VoiceLog.Stage.API, "AI reading unavailable ($ai); using OCR")
+        }
+
         val cloud = if (frame != null && cloudVisionOcr.isAvailable) {
             withContext(Dispatchers.IO) {
                 try {

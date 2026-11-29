@@ -141,4 +141,25 @@ class SpokenTextTest {
         assertFalse(SpokenText.containsDevanagari("Emergency Exit"))
         assertFalse(SpokenText.containsDevanagari(""))
     }
+
+    // ── Which voice reads mixed-script text ──
+
+    @Test
+    fun `an English label with a few Hindi words is read by the English voice`() {
+        // Field log: "Amul. GOLD. MILKY MILK अमल. PASTEURISED FULL CREAM" switched the WHOLE
+        // sentence to the Hindi voice, which wasn't installed — and nothing was heard.
+        val text = "Amul. GOLD. MILKY MILK अमल. PASTEURISED FULL CREAM MILK"
+        assertFalse(SpokenText.mostlyDevanagari(text))
+        assertEquals("Amul. GOLD. MILKY MILK. PASTEURISED FULL CREAM MILK", SpokenText.withoutDevanagari(text))
+    }
+
+    @Test
+    fun `text that is mostly Hindi is for the Hindi voice`() {
+        assertTrue(SpokenText.mostlyDevanagari("आपातकालीन निकास EXIT"))
+    }
+
+    @Test
+    fun `removing Hindi from Hindi-only text leaves nothing to say`() {
+        assertEquals("", SpokenText.withoutDevanagari("आपातकालीन निकास"))
+    }
 }

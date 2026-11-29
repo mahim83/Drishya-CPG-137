@@ -263,6 +263,18 @@ Speak directly to them: "ahead of you", "on your left". Never say "the image" or
 If the picture is too dark or blurry to tell, say so and suggest holding the phone steady at chest height.`;
 
 /**
+ * "Read this", done the way a sighted helper would: the text that matters, in reading order,
+ * rather than raw OCR fragments ("Amu. GOLD. MILICY MILK … aresz. Sout So" — field log).
+ */
+const READ_PROMPT = `A blind person is pointing their phone camera at something and asked you to read it to them. Say the text that matters as one short spoken passage of plain English, at most six sentences. No lists, no markdown.
+For a product or package: say the brand, the product, and key details that are visible, such as variant, size or weight, expiry or best-before date, and price.
+For a sign, notice, screen, menu or document: read the main text in natural reading order. For a long document, read the heading and the first few lines, then say roughly how much more text there is.
+Join words that are split across lines, but never invent text you cannot actually see. If part of it is unreadable, say so.
+If the text is in Hindi or another language, say what it says in English and mention the original language.
+If there is no readable text, say so and suggest moving the phone closer or into better light.
+Do not describe the surroundings unless it helps identify what is being read. Never say "the image" or "the photo".`;
+
+/**
  * Describes what the phone camera sees, for "what scene is in front of me".
  *
  * Input:  { imageBase64: string, mimeType?: "image/jpeg" | "image/png" | "image/webp" }
@@ -288,6 +300,8 @@ exports.describeScene = onCall(
       throw new HttpsError("unauthenticated", "Sign in to describe a scene.");
     }
     const { imageBase64, mimeType } = readImage(request.data);
+    // "read" = read the text on what the camera sees; anything else = describe the scene.
+    const reading = String(request.data?.mode ?? "") === "read";
 
     // The quota transaction and the model call run side by side: the quota write is a
     // Firestore round trip that would otherwise sit in front of every description. If the
@@ -300,18 +314,19 @@ exports.describeScene = onCall(
           {
             role: "user",
             content: [
-              { type: "text", text: SCENE_PROMPT },
+              { type: "text", text: reading ? READ_PROMPT : SCENE_PROMPT },
               {
                 type: "image_url",
                 // "low" = the model reads a 512 px version: far fewer image tokens, so a
                 // much faster reply. Scene layout survives; fine print is READ_TEXT's job.
-                image_url: { url: `data:${mimeType};base64,${imageBase64}`, detail: "low" },
+                // Text needs the full-resolution read; a scene does fine at "low".
+                image_url: { url: `data:${mimeType};base64,${imageBase64}`, detail: reading ? "high" : "low" },
               },
             ],
           },
         ],
-        temperature: 0.3,
-        max_tokens: 180, // 2-4 spoken sentences; fewer tokens to generate = sooner answer
+        temperature: reading ? 0.1 : 0.3, // reading wants fidelity, not phrasing
+        max_tokens: reading ? 300 : 180, // fewer tokens to generate = sooner answer
       },
       35_000
     );

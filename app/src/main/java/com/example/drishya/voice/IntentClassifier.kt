@@ -390,10 +390,11 @@ object IntentClassifier {
         // a destination and would otherwise be looked up as a place called "two".
         extractResultChoice(upper)?.let { return "$PICK_RESULT_PREFIX$it" }
 
+        val shortRequest = upper.split(' ').count { it.isNotBlank() } <= MAX_SCENE_REQUEST_WORDS
         val exact = when {
             // First: "describe what's around me" asks for a picture of the SCENE, and would
             // otherwise be taken by NEARBY ("what's around") as a request for nearby places.
-            SCENE_PATTERN.containsMatchIn(upper) -> "DESCRIBE_SCENE"
+            shortRequest && SCENE_PATTERN.containsMatchIn(upper) -> "DESCRIBE_SCENE"
             // "next option" is about the destination, so before NEXT_TURN's "what's next".
             NEXT_OPTION_PATTERN.containsMatchIn(upper) -> "NEXT_OPTION"
             NEXT_TURN_PATTERN.containsMatchIn(upper) -> "NEXT_TURN"
@@ -435,7 +436,7 @@ object IntentClassifier {
             // catch-all, so they go last.
             READ_TEXT_PATTERN.containsMatchIn(upper) -> "READ_TEXT"
             EXIT_PATTERN.containsMatchIn(upper) -> "EXIT"
-            IN_FRONT_PATTERN.containsMatchIn(upper) -> "WHAT_IS_IN_FRONT"
+            shortRequest && IN_FRONT_PATTERN.containsMatchIn(upper) -> "WHAT_IS_IN_FRONT"
             else -> null
         }
         if (exact != null) return exact
@@ -813,9 +814,21 @@ object IntentClassifier {
             "|WHAT('?S| IS| WAS) WRITTEN|WRITTEN (HERE|THERE))\\b"
     )
 
+    /**
+     * An actual REQUEST about what's ahead — not any sentence containing "front", "object"
+     * or "detect". The single-keyword version started AI scene descriptions from overheard
+     * conversation ("…kuchh book detect ho jaaye", "object detection") — field log, 29 Nov.
+     */
     private val IN_FRONT_PATTERN = Regex(
-        "\\b(FRONT|AHEAD|OBSTACLE|OBJECT|DETECT|WHAT'?S THERE)\\b"
+        "\\b(WHAT'?S|WHAT IS|ANYTHING|ANY)\\b.*\\b(IN FRONT|AHEAD)\\b" +
+            "|\\bANY (OBSTACLES?|OBJECTS?)\\b|\\bWHAT'?S THERE\\b|\\bCHECK (FOR )?(OBSTACLES|AHEAD)\\b"
     )
+
+    /**
+     * Scene questions are short. A long sentence that happens to contain one of their words
+     * is conversation, and describing the scene costs an AI call and a minute of speech.
+     */
+    private const val MAX_SCENE_REQUEST_WORDS = 10
 
     /**
      * A full description of what the camera sees, Seeing-AI style — not the object list.
