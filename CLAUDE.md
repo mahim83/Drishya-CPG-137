@@ -89,6 +89,10 @@ Ships the stock COCO `yolov8n.tflite` (80 classes, 640 px) with `coco_labels.txt
 - **Do not tune against generated signals.** A cadence-regularity check scored 100% on synthetic sine traces (perfectly periodic) but in the field reset constantly and dropped many genuine steps. Amplitude alone can't separate the cases either: a hand waved at 0.8 Hz (~2.25) beats a slow walk (~1.51).
 - **Do:** record real walks with a known step count via `TraceRecorder` (JSONL in `filesDir/traces/`, pull with `adb shell run-as com.example.drishya ls files/traces`), replay them through `TraceReplayerTest`, and validate against that corpus before changing any constant. `TraceReplayerTest` currently only has a synthetic trace — a real corpus doesn't exist yet.
 
+## Known issue: the system recogniser can't reliably hear "Drishya"
+
+The wake word runs on Android's `SpeechRecognizer` (re-armed every few seconds). Field logs (OnePlus CPH2467, Android 15, en-IN, Nov 2026) show the bare name — about one second of speech, mic open and speech detected — returned as `ERROR_NO_MATCH` in most attempts; longer sentences transcribe fine, and "hey Drishya, who is the…" lost its first words. `EXTRA_BIASING_STRINGS` with the name made it worse (0 of 10+) and was reverted. The recogniser also fails with network errors on flaky Wi-Fi. The real fix is a dedicated on-device wake-word detector (openWakeWord / microWakeWord) gating the recogniser; until then, don't spend more effort tuning recogniser extras for the name. The `WAKE:` lines in `VoiceLog` (mic opening/ready/speech/close timings) are the evidence trail.
+
 ## Security
 
 - `firestore.rules`: default-deny. `/users/{id}` is readable by any *signed-in* user (phone login must look a profile up by phone number) and writable only by its owner; `/telemetry_logs` is per-user. Tightening `/users` reads fully means moving the phone lookup into a Cloud Function that verifies the caller's phone claim.
