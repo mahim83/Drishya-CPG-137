@@ -65,6 +65,10 @@ class NavigationForegroundService : LifecycleService() {
     /** The current command session was opened by the wake-word engine (not a button). */
     @Volatile
     private var wakeTriggered = false
+
+    /** When the wake engine last fired, so the instant earcon isn't clipped by the mute. */
+    @Volatile
+    private var wakeHeardAtMs = 0L
     private var mediaSession: MediaSession? = null
 
     // ── The announcer pipeline ──
@@ -167,6 +171,9 @@ class NavigationForegroundService : LifecycleService() {
 
     /** How long a read may take before the user is told it is still working. */
     private val SLOW_READ_NOTICE_MS = 2_500L
+
+    /** Length of the "listening" earcon, plus a margin, before muting its stream. */
+    private val WAKE_EARCON_MS = 170L
 
     /** Most answers land in ~2 s; web-searched ones in ~8 s. Reassure only past this. */
     private val SLOW_ASSISTANT_NOTICE_MS = 2_500L
@@ -612,8 +619,15 @@ class NavigationForegroundService : LifecycleService() {
                 // and it is exactly the "randomly stops responding" that was reported.
                 val recovered = try {
                     val token = try {
+                        if (wakeTriggered) {
+                            // Let the instant earcon finish before the beep-mute lands on its stream.
+                            val sinceWake = android.os.SystemClock.elapsedRealtime() - wakeHeardAtMs
+                            if (sinceWake < WAKE_EARCON_MS) delay(WAKE_EARCON_MS - sinceWake)
+                        }
                         captureOnce(
-                            suppressBeep = !commandSession,
+                            // After the wake engine, the earcon already said "speak now": mute
+                            // the recogniser's own start tone so there's one beep, not two.
+                            suppressBeep = !commandSession || wakeTriggered,
                             requireWakeWord = !commandSession
                         )
                     } finally {
@@ -665,14 +679,20 @@ class NavigationForegroundService : LifecycleService() {
      */
     private suspend fun awaitWakeWord(): Boolean {
         val heard = java.util.concurrent.atomic.AtomicBoolean(false)
-        wakeWordListener.start { heard.set(true) }
+        wakeWordListener.start {
+            // Answer the INSTANT the phrase is heard — beep + buzz now, not ~0.8 s later when
+            // the recogniser has the mic ready (its own start tone is muted for this session).
+            earconPlayer.listening()
+            wakeHeardAtMs = android.os.SystemClock.elapsedRealtime()
+            heard.set(true)
+        }
         try {
             while (kotlinx.coroutines.currentCoroutineContext().isActive) {
                 if (heard.get()) return true
                 if (commandModeRequested || DrishyaState.isListeningPaused || voiceIntentManager.mappingMode) {
                     return false
                 }
-                delay(80L)
+                delay(30L)
             }
             return false
         } finally {
