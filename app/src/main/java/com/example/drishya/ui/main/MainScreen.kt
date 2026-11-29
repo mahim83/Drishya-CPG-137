@@ -85,6 +85,28 @@ fun MainScreen(
     // Navigation Tab state
     var selectedTab by remember { mutableStateOf(MainTab.HUD) }
 
+    // ── A street route opens the map by itself ──
+    // Nobody should have to find the Outdoor tab to see their own route — least of all a
+    // low-vision user or the helper beside them. When a NEW street route starts (by voice
+    // or from search), switch to the map once. Once per route: if the user then picks
+    // another tab, they are not dragged back on every poll.
+    LaunchedEffect(Unit) {
+        var shownFor: String? = null
+        while (true) {
+            val streetRoute = com.example.drishya.core.DrishyaState.isNavigating &&
+                (com.example.drishya.core.DrishyaState.destinationLatitude != 0.0 ||
+                    com.example.drishya.core.DrishyaState.destinationLongitude != 0.0)
+            val goal = com.example.drishya.core.DrishyaState.activeGoal
+            if (streetRoute && goal != shownFor) {
+                shownFor = goal
+                selectedTab = MainTab.OUTDOOR
+            } else if (!streetRoute) {
+                shownFor = null
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+
     // Dynamic Camera Permission Tracking
     var hasCameraPermission by remember {
         mutableStateOf(
