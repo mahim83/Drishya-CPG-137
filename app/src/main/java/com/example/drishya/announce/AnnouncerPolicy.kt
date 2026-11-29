@@ -201,8 +201,12 @@ class AnnouncerPolicy(
         }
 
         // 4 ── Stranger walking up to the user.
+        // On a route, or with commentary opted in. Off a route at a desk it was nearly
+        // always the user's own face, and the sentence shut the microphone (field log).
         val unknownApproaching = world.faces(now).any { it.name == null && it.approaching }
-        if (unknownApproaching && now - unknownFaceAt > UNKNOWN_FACE_COOLDOWN_MS) {
+        if (unknownApproaching && (navigating || ambientNamingEnabled) &&
+            now - unknownFaceAt > UNKNOWN_FACE_COOLDOWN_MS
+        ) {
             unknownFaceAt = now
             return Decision(
                 text = "Someone I don't recognize is approaching.",

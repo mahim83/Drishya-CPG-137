@@ -623,9 +623,13 @@ class NavigationEngine(
             // Back on the route: a later correction should land straight away rather than
             // being held back by the cooldown from this one.
             clearUrgentState()
-            if (guidance.instructionText != lastIndoorDirections) {
+            // Only lines worth saying: a leg's opening, and its countdown milestones. The
+            // in-between countdown ("4 meters… 3 meters…") stays on screen and in "how far".
+            if (guidance.instructionText != lastIndoorDirections && guidance.worthSpeaking) {
                 speakNav(guidance.instructionText)
                 lastIndoorDirections = guidance.instructionText
+            } else if (guidance.instructionText != lastIndoorDirections) {
+                DrishyaState.updateInstruction(guidance.instructionText)
             }
         }
     }

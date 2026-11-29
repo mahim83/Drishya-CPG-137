@@ -258,14 +258,23 @@ class AnnouncerPolicyTest {
     @Test
     fun `unknown approaching person mentioned with long cooldown`() {
         world.noteFaces(listOf(FaceSighting(null, 0.5f, 2.0f, approaching = true, trackId = 3)))
-        val decision = policy.tick(navigating = false)
+        val decision = policy.tick(navigating = true)
         assertNotNull(decision)
         assertTrue(decision!!.deferrable)
         assertTrue(decision.text.contains("don't recognize"))
 
         now += 60_000L
         world.noteFaces(listOf(FaceSighting(null, 0.5f, 2.0f, approaching = true, trackId = 4)))
-        assertNull(policy.tick(navigating = false)) // 3-minute cooldown holds
+        assertNull(policy.tick(navigating = true)) // 3-minute cooldown holds
+    }
+
+    @Test
+    fun `an unknown face at a desk off a route is not announced by default`() {
+        // Field log: "Someone I don't recognize is approaching." with the phone on a desk —
+        // almost certainly the user's own face — and it shut the microphone like any other
+        // sentence. Off a route it is opt-in commentary; on a route it still speaks.
+        world.noteFaces(listOf(FaceSighting(null, 0.5f, 2.0f, approaching = true, trackId = 3)))
+        assertNull(policy.tick(navigating = false))
     }
 
     // ── Simulator demo mode ──

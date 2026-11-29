@@ -46,6 +46,44 @@ class IndoorRouterTest {
         throw AssertionError("Never reached instruction starting with '$prefix'")
     }
 
+    // ── Saying less: the countdown is spoken at milestones, not every meter ──
+
+    @Test
+    fun `the countdown along a leg is spoken only at its milestones`() {
+        // Field log: "Walk 4 meters… 3… 2… 1 meter" with three of them inside one second —
+        // hand movement counted as steps, and every changed number was read aloud, each
+        // one shutting the microphone. The text stays exact; only milestones are spoken.
+        router.setGoal("WASHROOM") // "Walk 5 meters forward", spoken on entry
+        val spoken = ArrayList<String>()
+        val silent = ArrayList<String>()
+        var last = router.getGuidance().instructionText
+        repeat(8) {
+            val g = step(0f)
+            // Only CHANGED lines can be spoken (NavigationEngine never repeats a line).
+            if (g.instructionText != last && g.instructionText.startsWith("Walk")) {
+                if (g.worthSpeaking) spoken.add(g.instructionText) else silent.add(g.instructionText)
+            }
+            last = g.instructionText
+        }
+        assertEquals(listOf("Walk 2 meters forward"), spoken)
+        assertTrue("4 and 3 meters must stay silent: $silent", silent.any { it.startsWith("Walk 4") })
+    }
+
+    @Test
+    fun `countdown milestones are halfway on a long leg and two meters out`() {
+        // entry 10 m: halfway (5) and 2 m are spoken; nothing else.
+        assertFalse(IndoorRouter.countdownWorthSpeaking(entryDist = 10, previousDist = 10, newDist = 9))
+        assertTrue(IndoorRouter.countdownWorthSpeaking(entryDist = 10, previousDist = 6, newDist = 5))
+        assertFalse(IndoorRouter.countdownWorthSpeaking(entryDist = 10, previousDist = 5, newDist = 4))
+        assertTrue(IndoorRouter.countdownWorthSpeaking(entryDist = 10, previousDist = 3, newDist = 2))
+        assertFalse(IndoorRouter.countdownWorthSpeaking(entryDist = 10, previousDist = 2, newDist = 1))
+        // A burst of miscounted steps jumping past a milestone still speaks once.
+        assertTrue(IndoorRouter.countdownWorthSpeaking(entryDist = 10, previousDist = 7, newDist = 4))
+        // Short legs: the entry announcement already gave the distance.
+        assertFalse(IndoorRouter.countdownWorthSpeaking(entryDist = 3, previousDist = 3, newDist = 2))
+        assertFalse(IndoorRouter.countdownWorthSpeaking(entryDist = 5, previousDist = 5, newDist = 4))
+    }
+
     // ── Instructions & the 3m-not-4m regression ──
 
     @Test

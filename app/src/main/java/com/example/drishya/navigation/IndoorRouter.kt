@@ -15,7 +15,13 @@ data class IndoorGuidance(
     val hasArrived: Boolean = false,
     /** Corrective/critical line that must be spoken immediately, even if the same
      * text was already spoken before (the caller normally suppresses repeats). */
-    val urgent: Boolean = false
+    val urgent: Boolean = false,
+    /**
+     * Whether this line deserves to be SAID, as opposed to shown and kept current for "how
+     * far". A leg's opening line always is; its metre-by-metre countdown only at milestones
+     * (see [IndoorRouter.countdownWorthSpeaking]).
+     */
+    val worthSpeaking: Boolean = true
 )
 
 /**
@@ -145,6 +151,10 @@ class IndoorRouter(val map: IndoorMap) {
     // just-announced turn ("Turn left. 3 meters to Washroom") isn't instantly overwritten by
     // a forward-countdown line at the same distance.
     private var legInstruction = "Walk forward"
+    /** Whether [legInstruction] is a line to speak (leg opening or countdown milestone). */
+    private var legInstructionSpoken = true
+    /** The countdown distance last seen on this leg, to detect crossing a milestone. */
+    private var lastCountdownDist = -1
     private var legEntryDistInt = -1
 
     private val ARRIVAL_RADIUS_M = 1.0f
@@ -706,15 +716,23 @@ class IndoorRouter(val map: IndoorMap) {
             facingBearing = legBearing
             legJustEntered = false
             legEntryDistInt = lastAnnouncedDistInt
+            lastCountdownDist = lastAnnouncedDistInt
             legInstruction = describeLeg(turnDescriptor, lastAnnouncedDistInt, currentPath[announceIndex])
+            legInstructionSpoken = true
         } else if (lastAnnouncedDistInt < legEntryDistInt) {
             // Progressed along the leg — switch from the turn line to a plain forward countdown.
+            // The text stays exact; whether it is SPOKEN depends on crossing a milestone.
+            if (lastAnnouncedDistInt != lastCountdownDist) {
+                legInstructionSpoken =
+                    countdownWorthSpeaking(legEntryDistInt, lastCountdownDist, lastAnnouncedDistInt)
+                lastCountdownDist = lastAnnouncedDistInt
+            }
             legInstruction = describeLeg("straight", lastAnnouncedDistInt, currentPath[announceIndex])
         }
         // else: distance unchanged since entry — keep the same instruction so a just-announced
         // turn isn't immediately overwritten (the caller only re-speaks when the text changes).
 
-        return IndoorGuidance(instructionText = legInstruction)
+        return IndoorGuidance(instructionText = legInstruction, worthSpeaking = legInstructionSpoken)
     }
 
     private fun distanceTo(node: IndoorNode): Float {
@@ -755,6 +773,24 @@ class IndoorRouter(val map: IndoorMap) {
     }
 
     companion object {
+        /**
+         * Whether a countdown step from [previousDist] to [newDist] metres on a leg that
+         * opened at [entryDist] metres should be said aloud.
+         *
+         * Milestones only: halfway on a leg of 8 m or more, and 2 m before its end on a leg of
+         * 4 m or more. The opening line already gave the distance; reading every metre after
+         * it was the field-reported chatter (three lines in one second when the step counter
+         * misfired), and every line shut the microphone. A jump that skips past a milestone
+         * still speaks it, once.
+         */
+        fun countdownWorthSpeaking(entryDist: Int, previousDist: Int, newDist: Int): Boolean {
+            val milestones = buildList {
+                if (entryDist >= 8) add(entryDist / 2)
+                if (entryDist >= 4) add(2)
+            }
+            return milestones.any { m -> previousDist > m && newDist <= m }
+        }
+
         // Uncertainty model: σ in meters. Values follow the implementation plan's PDR
         // budget (~0.25 m of drift per meter walked when steps agree with the route).
         private const val SIGMA_INITIAL_M = 1.0f
