@@ -250,9 +250,15 @@ class VoiceIntentManager(private val context: Context) {
         }
     }
 
+    private var sessionStartedAt = 0L
+    private var lastSessionEndedAt = 0L
+    private fun sinceStart(): Long = android.os.SystemClock.elapsedRealtime() - sessionStartedAt
+
     /** Delivers a result exactly once per listening session. */
     private fun deliverResult(token: String) {
         val callback = activeCallback ?: return
+        lastSessionEndedAt = android.os.SystemClock.elapsedRealtime()
+        VoiceLog.record(VoiceLog.Stage.WAKE, "session closed +${sinceStart()}ms -> $token")
         activeCallback = null
         isListening = false
         mainHandler.removeCallbacks(watchdogRunnable)
@@ -339,11 +345,20 @@ class VoiceIntentManager(private val context: Context) {
             }
 
             recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
+                // ── Timing trace (diagnostic) ──
+                // Where a spoken "Hey Drishya" goes missing: before the mic was ready, while
+                // a session was busy with other speech, or in the gap between sessions.
+                override fun onReadyForSpeech(params: Bundle?) {
+                    VoiceLog.record(VoiceLog.Stage.WAKE, "mic ready +${sinceStart()}ms (wake=$requireWakeWord)")
+                }
+                override fun onBeginningOfSpeech() {
+                    VoiceLog.record(VoiceLog.Stage.WAKE, "speech began +${sinceStart()}ms")
+                }
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
+                override fun onEndOfSpeech() {
+                    VoiceLog.record(VoiceLog.Stage.WAKE, "speech ended +${sinceStart()}ms")
+                }
 
                 override fun onError(error: Int) {
                     isListening = false
@@ -457,6 +472,9 @@ class VoiceIntentManager(private val context: Context) {
                 unmuteRecognizerBeep()
             }
             onListeningStateChanged?.invoke(true)
+            sessionStartedAt = android.os.SystemClock.elapsedRealtime()
+            val gap = if (lastSessionEndedAt > 0) sessionStartedAt - lastSessionEndedAt else -1
+            VoiceLog.record(VoiceLog.Stage.WAKE, "mic opening (deaf gap since last session ${gap}ms)")
             recognizer.startListening(recognizerIntent)
             mainHandler.postDelayed(watchdogRunnable, WATCHDOG_TIMEOUT_MS)
         }

@@ -110,6 +110,7 @@ class NavigationForegroundService : LifecycleService() {
 
     /** Persisted in "drishya_audio": whether spoken obstacle alerts are switched on. */
     private val PREF_OBSTACLE_ALERTS = "obstacle_alerts_enabled"
+    private val PREF_AMBIENT_NAMING = "ambient_naming_enabled"
 
     /** A spoken shortlist has no scrollbar; past three nobody remembers the first. */
     private val SPOKEN_RESULTS = 3
@@ -403,6 +404,7 @@ class NavigationForegroundService : LifecycleService() {
             // Restore the user's object-alert choice. Muting has to survive a restart —
             // having to re-silence the app every session is its own kind of nagging.
             announcerPolicy.obstacleAlertsEnabled = prefs.getBoolean(PREF_OBSTACLE_ALERTS, true)
+            announcerPolicy.ambientNamingEnabled = prefs.getBoolean(PREF_AMBIENT_NAMING, false)
         }
 
         voiceIntentManager = VoiceIntentManager(this)
@@ -1856,11 +1858,17 @@ class NavigationForegroundService : LifecycleService() {
      */
     private fun setObstacleAlerts(enabled: Boolean): String {
         announcerPolicy.obstacleAlertsEnabled = enabled
+        // "Start object alerts" is the explicit opt-in to calm object naming too, which is
+        // off by default (see AnnouncerPolicy.ambientNamingEnabled); "stop" turns both off.
+        announcerPolicy.ambientNamingEnabled = enabled
         getSharedPreferences("drishya_audio", Context.MODE_PRIVATE)
-            .edit().putBoolean(PREF_OBSTACLE_ALERTS, enabled).apply()
+            .edit()
+            .putBoolean(PREF_OBSTACLE_ALERTS, enabled)
+            .putBoolean(PREF_AMBIENT_NAMING, enabled)
+            .apply()
         firebaseManager.addLog("SYSTEM", "Obstacle alerts ${if (enabled) "enabled" else "muted"}")
         return if (enabled) {
-            "Object alerts are back on."
+            "Object alerts on. I'll name things in front of you as you go."
         } else {
             "Object alerts off. I'll still guide you and tell you who's around. " +
                 "Say, start object alerts, to turn them back on."

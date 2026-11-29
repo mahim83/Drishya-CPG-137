@@ -67,6 +67,19 @@ class AnnouncerPolicy(
     var obstacleAlertsEnabled: Boolean = true
 
     /**
+     * Calm, unrequested naming of what's in the walking path when no route is running
+     * ("Chair right in front of you"). OFF by default.
+     *
+     * It was on, and the field log showed what it cost: a phone held at a desk named a
+     * chair, a laptop and a TV within 30 seconds, and every sentence shut the microphone
+     * for ~2.5 s — the "I have to say Hey Drishya many times" report. The user asks
+     * instead ("what's in front of me" → full scene description). Emergencies are not
+     * affected by this switch; "turn on object alerts" opts back in to the commentary.
+     */
+    @Volatile
+    var ambientNamingEnabled: Boolean = false
+
+    /**
      * [navigating]: a route is active — guidance owns the voice.
      * [simulationDemo]: Simulator-tab mode; mock obstacles have no real geometry or
      * motion history, so path/movement gating is bypassed to keep the demo audible.
@@ -101,7 +114,10 @@ class AnnouncerPolicy(
             .filter { !isSuppressedPerson(it, namedFaceFresh) }
             .filter {
                 it.timeToContactS < ttcBar ||
-                    (moving && it.distanceM < nearBar) ||
+                    // Near AND getting nearer. "Moving" alone can't be trusted: the step
+                    // detector counts hand movement as walking, and this condition fired
+                    // SAFETY for a laptop 0.3 m away on a desk (ttc = ∞).
+                    (moving && it.distanceM < nearBar && it.closingSpeedMps > 0f) ||
                     (simulationDemo && it.distanceM < SIM_ALERT_DISTANCE_M)
             }
             // Saying it again changes nothing unless it got materially closer.
@@ -164,7 +180,7 @@ class AnnouncerPolicy(
                     lastSoftEarconAt = now
                     return Decision(text = "", softEarcon = true)
                 }
-            } else {
+            } else if (ambientNamingEnabled || simulationDemo) {
                 // Only objects the user has not already been told about. A room whose
                 // furniture hasn't moved produces NOTHING, however long they walk around
                 // in it — that is the difference between assistance and nagging.

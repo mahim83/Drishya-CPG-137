@@ -35,6 +35,43 @@ class AnnouncerPolicyTest {
         world.noteObstacle(obstacle(label, to))
     }
 
+    // ── Quiet by default: off a route the app answers questions, it doesn't narrate ──
+
+    @Test
+    fun `by default, pointing the camera at things off a route says nothing`() {
+        // Field log: phone held at a desk, nobody speaking — "Chair right in front of you",
+        // "Laptop…", "Tv…" within 30 s, and every one of them shut the microphone, which is
+        // why "Hey Drishya" had to be said several times. The user asks ("what's in front of
+        // me") instead; the commentary is opt-in.
+        world.noteObstacle(obstacle("chair", 1.2f))
+        assertNull(policy.tick(navigating = false))
+        world.noteStep()
+        world.noteObstacle(obstacle("tv", 1.5f))
+        assertNull(policy.tick(navigating = false))
+    }
+
+    @Test
+    fun `a close object that is not getting closer is not an emergency, even if steps were counted`() {
+        // Field log: "[OBSTACLE_ALERT] laptop at 0.3 m (ttc=Infinitys)", spoken as SAFETY.
+        // The step detector counts hand movement as walking, so "moving and within 0.9 m"
+        // fired for a laptop on the desk in front of the user. Nearness alone is not danger;
+        // getting nearer is.
+        world.noteStep()
+        world.noteObstacle(obstacle("laptop", 0.3f))
+        now += 500L
+        world.noteObstacle(obstacle("laptop", 0.3f))
+        assertNull(policy.tick(navigating = false))
+    }
+
+    @Test
+    fun `walking into something close is still an emergency`() {
+        world.noteStep()
+        closingObstacle("pole", 1.4f, 0.8f, spanMs = 1_000L) // 0.6 m/s closing, 0.8 m away
+        val decision = policy.tick(navigating = false)
+        assertNotNull(decision)
+        assertTrue(decision!!.urgent)
+    }
+
     // ── Standing still means silence ON A ROUTE; off one, pointing is asking ──
 
     @Test
@@ -46,7 +83,8 @@ class AnnouncerPolicyTest {
     }
 
     @Test
-    fun `stationary and idle - holding the camera on something names it`() {
+    fun `with commentary on, stationary and idle - holding the camera on something names it`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         // Off a route there is no movement signal to wait for, and requiring one had the
         // intent backwards: someone holding the camera on an object is ASKING what it is.
         // The app used to answer with silence while the on-screen chip — which its blind
@@ -59,6 +97,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `naming what is in front does not become narration`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         // The relaxed gate must not turn into chatter: an object already named stays
         // silent until it is materially closer or has been out of view.
         world.noteObstacle(obstacle("chair", 1.2f))
@@ -83,6 +122,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `walking idle - in-path obstacle produces one deferrable ambient mention`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         world.noteStep()
         world.noteObstacle(obstacle("chair", 1.2f))
         val decision = policy.tick(navigating = false)
@@ -98,6 +138,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `walking idle - multiple objects aggregate into one sentence`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         world.noteStep()
         world.noteObstacle(obstacle("chair", 1.0f))
         world.noteObstacle(obstacle("dining table", 2.0f))
@@ -144,6 +185,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `a calm scene mention does not muzzle an imminent collision behind it`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         // The ambient tier and the emergency tier used to share one 8-second floor, so the
         // least important thing the app says could silence the most important one. Someone
         // told about a chair and then stepping into a pole must hear about the pole.
@@ -264,6 +306,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `an unchanged obstacle is never repeated however long you stand near it`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         world.noteStep()
         world.noteObstacle(obstacle("couch", 1.4f))
         assertNotNull(policy.tick(navigating = false))
@@ -279,6 +322,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `an obstacle getting materially closer IS worth repeating`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         world.noteStep()
         world.noteObstacle(obstacle("couch", 2.4f)) // inside the ambient range
         assertNotNull(policy.tick(navigating = false))
@@ -293,6 +337,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `leaving a room and coming back makes it worth mentioning again`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         world.noteStep()
         world.noteObstacle(obstacle("couch", 1.5f))
         assertNotNull(policy.tick(navigating = false))
@@ -321,6 +366,7 @@ class AnnouncerPolicyTest {
 
     @Test
     fun `unmuting restores obstacle alerts`() {
+        policy.ambientNamingEnabled = true // opt-in commentary ("turn on object alerts")
         policy.obstacleAlertsEnabled = false
         world.noteStep()
         world.noteObstacle(obstacle("chair", 1.2f))
