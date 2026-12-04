@@ -751,11 +751,7 @@ class NavigationForegroundService : LifecycleService() {
                 // the user nothing they can act on. And only say anything at all if they
                 // were expecting an answer, or a failed passive re-arm would talk at them
                 // out of nowhere every few seconds.
-                if (commandSession) {
-                    goTo(ConversationState.ERROR_RECOVERY)
-                    commandModeRequested = true
-                    answer("I couldn't hear that. Please try again.")
-                }
+                if (commandSession) retryQuietlyOnce()
                 false
             }
 
@@ -763,7 +759,7 @@ class NavigationForegroundService : LifecycleService() {
             "SUPERSEDED", "CANCELLED", "NO_WAKE_WORD" -> true
 
             "NO_INPUT" -> {
-                handleSilence()
+                handleSilence(commandSession)
                 true
             }
 
@@ -787,12 +783,10 @@ class NavigationForegroundService : LifecycleService() {
                         goTo(ConversationState.LISTENING)
                         answer("Sorry, say that again.")
                     } else {
+                        // Second miss in a row: stop and hand back to the wake word, without
+                        // the spoken menu of examples (the user found it too much talk).
                         unknownRetryCount = 0
                         goTo(ConversationState.IDLE)
-                        answer(
-                            "I still didn't catch that. You can say a place to go to, " +
-                                "say read text, or say where am I."
-                        )
                     }
                 }
                 true
@@ -800,6 +794,7 @@ class NavigationForegroundService : LifecycleService() {
 
             else -> {
                 unknownRetryCount = 0
+                quietRetryUsed = false
                 conversation.clearUnanswered()
                 goTo(ConversationState.PROCESSING_COMMAND)
                 handleVoiceCommand(token)
@@ -816,8 +811,12 @@ class NavigationForegroundService : LifecycleService() {
      * that is not patience, it is an invitation to misread the next thing the user says to
      * somebody else as a destination.
      */
-    private fun handleSilence() {
-        if (!conversation.isAwaitingAnswer()) return
+    private fun handleSilence(commandSession: Boolean = false) {
+        if (!conversation.isAwaitingAnswer()) {
+            // The user said "Hey Jarvis" and then we heard nothing usable.
+            if (commandSession) retryQuietlyOnce()
+            return
+        }
 
         conversation.noteUnanswered()
         if (conversation.shouldGiveUpAsking()) {
@@ -826,6 +825,30 @@ class NavigationForegroundService : LifecycleService() {
         } else {
             commandModeRequested = true
             answer("I didn't hear a destination. You can say the name of a place.")
+        }
+    }
+
+    /** True once a quiet retry has been spent; reset by any command that gets through. */
+    private var quietRetryUsed = false
+
+    /**
+     * After "Hey Jarvis", nothing usable came back from the recogniser (silence, "no match",
+     * or a recogniser error). Reopen the microphone once, with only its beep — no spoken
+     * "I couldn't hear that", which the user found to be noise — so they just say the
+     * command again. The beep is the cue, so this is not a silent failure. A second miss in a
+     * row hands back to the wake word, quietly, rather than holding the mic open on whatever
+     * is said nearby.
+     */
+    private fun retryQuietlyOnce() {
+        if (!quietRetryUsed) {
+            quietRetryUsed = true
+            commandModeRequested = true
+            goTo(ConversationState.LISTENING)
+            VoiceLog.record(VoiceLog.Stage.ACTION, "nothing usable heard; reopening mic once (beep only)")
+        } else {
+            quietRetryUsed = false
+            goTo(ConversationState.IDLE)
+            VoiceLog.record(VoiceLog.Stage.ACTION, "nothing usable heard twice; back to wake word")
         }
     }
 
