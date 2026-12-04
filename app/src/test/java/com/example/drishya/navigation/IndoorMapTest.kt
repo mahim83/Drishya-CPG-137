@@ -89,4 +89,50 @@ class IndoorMapTest {
         assertNull(map.resolve("WASHROOM"))
         assertNull(map.resolve("GARDEN"))
     }
+
+    // ── Multi-word rooms on user-built maps ──
+    // Recorded and floor-plan maps store "Common Room" as COMMON_ROOM; speech and signs
+    // have spaces. Matching only the literal id sent "take me to the common room" to an
+    // outdoor place search.
+
+    private val numberedRooms = IndoorMap(
+        """
+        {
+          "nodes": [
+            { "id": "ENTRANCE", "displayName": "Entrance", "x": 0.0, "y": 0.0 },
+            { "id": "COMMON_ROOM", "displayName": "Common Room", "x": 0.0, "y": 3.0 },
+            { "id": "ROOM_1", "displayName": "Room 1", "x": 0.0, "y": 6.0 },
+            { "id": "ROOM_101", "displayName": "Room 101", "x": 0.0, "y": 9.0 }
+          ],
+          "edges": [["ENTRANCE", "COMMON_ROOM"], ["COMMON_ROOM", "ROOM_1"], ["ROOM_1", "ROOM_101"]]
+        }
+        """.trimIndent()
+    )
+
+    @Test
+    fun `findMentioned matches multi-word ids written with spaces`() {
+        assertEquals("COMMON_ROOM", numberedRooms.findMentioned("TAKE ME TO THE COMMON ROOM")?.id)
+        assertEquals("ROOM_101", numberedRooms.findMentioned("take me to room 101")?.id)
+        assertEquals("COMMON_ROOM", numberedRooms.findMentioned("COMMON   ROOM ->")?.id)
+    }
+
+    @Test
+    fun `a room number never matches inside a longer number`() {
+        assertEquals("ROOM_1", numberedRooms.findMentioned("go to room 1")?.id)
+        assertNull(numberedRooms.findMentioned("go to room 10"))
+        assertNull(numberedRooms.findMentioned("go to room 1010"))
+    }
+
+    @Test
+    fun `spoken multi-word rooms classify as indoor destinations, not place searches`() {
+        val resolver: (String) -> String? = { numberedRooms.findMentioned(it)?.id }
+        assertEquals(
+            "COMMON_ROOM",
+            com.example.drishya.voice.IntentClassifier.classify("take me to the common room", resolver)
+        )
+        assertEquals(
+            "ROOM_101",
+            com.example.drishya.voice.IntentClassifier.classify("take me to room 101", resolver)
+        )
+    }
 }

@@ -180,15 +180,38 @@ class IndoorMap(json: String) {
     }
 
     /**
-     * Finds the destination whose id or alias appears as a substring of [text] (OCR sign
-     * matching). Longest keys are tried first so e.g. "SLEEPING ROOM" beats "DRAWING".
+     * Finds the destination whose id or alias appears in [text] — spoken commands and OCR
+     * signs alike. Longest keys are tried first so e.g. "SLEEPING ROOM" beats "DRAWING".
+     *
+     * Underscores count as spaces on both sides: recorded and floor-plan maps store
+     * "Common Room" as COMMON_ROOM, while speech and signage have the space. Comparing the
+     * literal id meant no multi-word room on a user-built map could be asked for by voice
+     * ("take me to the common room" became an outdoor place search). A key that starts or
+     * ends with a digit must not touch another digit, so "room 10" is not ROOM_1.
      */
     fun findMentioned(text: String): IndoorNode? {
-        val upper = text.uppercase()
+        val spoken = normalizeForMatch(text)
         val candidates = nodes.values
-            .flatMap { node -> (listOf(node.id) + node.aliases).map { key -> key to node } }
+            .flatMap { node -> (listOf(node.id) + node.aliases).map { key -> normalizeForMatch(key) to node } }
+            .filter { it.first.isNotEmpty() }
             .sortedByDescending { it.first.length }
-        return candidates.firstOrNull { (key, _) -> upper.contains(key) }?.second
+        return candidates.firstOrNull { (key, _) -> mentions(spoken, key) }?.second
+    }
+
+    private fun normalizeForMatch(s: String): String =
+        s.uppercase().replace('_', ' ').replace(Regex("\\s+"), " ").trim()
+
+    private fun mentions(text: String, key: String): Boolean {
+        var from = 0
+        while (true) {
+            val at = text.indexOf(key, from)
+            if (at < 0) return false
+            val digitBefore = key.first().isDigit() && at > 0 && text[at - 1].isDigit()
+            val end = at + key.length
+            val digitAfter = key.last().isDigit() && end < text.length && text[end].isDigit()
+            if (!digitBefore && !digitAfter) return true
+            from = at + 1
+        }
     }
 
     fun nearestNode(x: Float, y: Float): IndoorNode {
