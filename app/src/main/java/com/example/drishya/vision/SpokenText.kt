@@ -45,6 +45,12 @@ object SpokenText {
         val merged = mergeSingleCharLines(lines)
             .map { mergeSpacedCharacters(it) }
             .let { dropConsecutiveDuplicates(it) }
+            // After the merges, so "E X I T" is already the word EXIT, not three stray letters.
+            .mapNotNull { dropJunk(it) }
+
+        // Nothing that reads as language survived: say "no clear text" rather than speak
+        // punctuation. (One real word is enough — "EXIT" is a whole sign.)
+        if (merged.isEmpty()) return ""
 
         val joined = joinIntoSentences(merged)
         return prependWarning(truncateAtSentence(tidy(joined), maxChars))
@@ -206,6 +212,59 @@ object SpokenText {
         }
         return out.joinToString(" ")
     }
+
+    /**
+     * Removes OCR fragments that cannot be words, and drops a line that is mostly fragments.
+     *
+     * Pointed at a screen or a cluttered label, OCR returns everything it can see as text:
+     * "google.com CONORN1062106rf - AKLOODLETgDyOg" and "To ( m ) f ance Each" (field log,
+     * Dec 2026, 171 and 304 words), recited until the length cap. Real misreads of real words
+     * ("chaned", "whited") can't be told apart from words without a dictionary and are left
+     * alone; what goes is what no language looks like — letters and digits mixed outside the
+     * shapes signs actually use, capitals scattered through a word, lone stray letters and
+     * brackets. Devanagari is never touched.
+     *
+     * Returns null when under half of the line's tokens survive: a line that is mostly noise
+     * is noise, and its two surviving "words" would only mislead.
+     */
+    internal fun dropJunk(line: String): String? {
+        val tokens = line.split(' ').filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return null
+        val kept = tokens.filter { looksLikeWord(it) }
+        if (kept.isEmpty() || kept.size * 2 < tokens.size) return null
+        return kept.joinToString(" ")
+    }
+
+    private fun looksLikeWord(token: String): Boolean {
+        if (containsDevanagari(token)) return true
+        // Judge the token without the punctuation that clings to it ("Exit," "(B12)").
+        val core = token.trim { !it.isLetterOrDigit() }
+        if (core.isEmpty()) return false
+
+        val letters = core.count { it.isLetter() }
+        val digits = core.count { it.isDigit() }
+        if (letters == 0) return digits in 1..8 || DATE_OR_TIME.matches(core) // 101, 2026, 12/05/2026
+        if (digits > 0) return SIGN_ALPHANUMERIC.matches(core)               // B12, 101A, 500ml, 2nd
+
+        if (core.length == 1) return core in LONE_LETTER_WORDS
+        if (core.length > MAX_WORD_LENGTH && !core.contains('.')) return false
+        // Capitals scattered through a word ("AKLOODLETgDyOg", "tgDyOg") — but not "iPhone"
+        // or "McDonald": one capital after a lower-case start is allowed.
+        val innerUpperAfterLower = core.windowed(2).count { it[0].isLowerCase() && it[1].isUpperCase() }
+        if (innerUpperAfterLower > 1) return false
+        // Four or more letters with no vowel is not English ("Grrph"); short acronyms are fine.
+        if (core.none { it.lowercaseChar() in VOWELS } && core.length >= 4 && core != core.uppercase()) return false
+        return true
+    }
+
+    /** "B12", "A101", "101A", "2nd", "500ml", "5kg", "24x7", "10am", "4G", "COVID-19". */
+    private val SIGN_ALPHANUMERIC = Regex(
+        """(?i)^(?:[a-z]{1,2}-?\d{1,4}[a-z]?|\d{1,5}[a-z]{1,3}|\d+(?:st|nd|rd|th)|\d+x\d+|[a-z]+-\d{1,3}|\d+[a-z]?/\d+[a-z]?)$"""
+    )
+    private val DATE_OR_TIME = Regex("""^\d{1,4}[/.:\-]\d{1,2}(?:[/.:\-]\d{1,4})?$""")
+    private val LONE_LETTER_WORDS = setOf("a", "A", "I", "&")
+    private const val VOWELS = "aeiouy"
+    private const val MAX_WORD_LENGTH = 20
 
     /** OCR frequently repeats a line it saw twice; hearing it twice is just confusing. */
     private fun dropConsecutiveDuplicates(lines: List<String>): List<String> {

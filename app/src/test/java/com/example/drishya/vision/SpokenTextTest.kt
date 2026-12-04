@@ -1,6 +1,7 @@
 package com.example.drishya.vision
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -161,5 +162,43 @@ class SpokenTextTest {
     @Test
     fun `removing Hindi from Hindi-only text leaves nothing to say`() {
         assertEquals("", SpokenText.withoutDevanagari("आपातकालीन निकास"))
+    }
+
+    // ── Junk fragments (field log, Dec 2026: "read this" pointed at a screen) ──
+
+    @Test
+    fun `screen OCR junk is dropped, real words are kept`() {
+        val spoken = SpokenText.forSpeech("google.com CONORN1062106rf - AKLOODLETgDyOg\nPlatform 2 trains to Delhi")
+        assertEquals("Platform 2 trains to Delhi.", spoken)
+    }
+
+    @Test
+    fun `a line that is mostly fragments is dropped whole`() {
+        assertNull(SpokenText.dropJunk("To ( m ) f ance Each"))
+        assertNull(SpokenText.dropJunk("1C1ONG dac0732 x9Qz Se C pics"))
+    }
+
+    @Test
+    fun `nothing but junk reads as no clear text`() {
+        assertEquals("", SpokenText.forSpeech("CONORN1062106rf AKLOODLETgDyOg\n( m ) f"))
+    }
+
+    @Test
+    fun `sign-style numbers, codes and quantities survive`() {
+        for (token in listOf("101", "101A", "B12", "A-101", "2nd", "500ml", "5kg", "24x7", "10am",
+                             "12/05/2026", "10:30", "COVID-19", "ATM", "OPD", "iPhone", "McDonald", "a", "I")) {
+            assertEquals(token, token, SpokenText.dropJunk(token))
+        }
+    }
+
+    @Test
+    fun `ordinary signs are untouched`() {
+        assertEquals("Room 101, Physics Lab.", SpokenText.forSpeech("Room 101, Physics Lab"))
+        assertEquals("Amul Gold Full Cream Milk 500ml.", SpokenText.forSpeech("Amul Gold Full Cream Milk 500ml"))
+    }
+
+    @Test
+    fun `Hindi is never treated as junk`() {
+        assertEquals("निकास", SpokenText.dropJunk("निकास"))
     }
 }
