@@ -24,15 +24,17 @@ Drishya ("vision" in Hindi) is an Android app for someone who can't look at a sc
 It was built as capstone project **CPG-137**.
 
 <p align="center">
-  <img src="docs/screenshots/navigation.jpg" alt="Indoor navigation: Turn left, 3 meters to Washroom, with a person detected 4.1 m ahead" width="200">
+  <img src="docs/screenshots/navigation.jpg" alt="Indoor navigation: Turn left, 3 meters to Washroom, with a person detected 4.1 m ahead" width="170">
   &nbsp;
-  <img src="docs/screenshots/maps.jpg" alt="Map tab: build a map from a floor-plan photo or by walking" width="200">
+  <img src="docs/screenshots/outdoor-navigation.jpg" alt="Outdoor walking navigation: 314 m, continue to your destination, Nava Nalanda Central Library, 4 min" width="170">
   &nbsp;
-  <img src="docs/screenshots/record-map.jpg" alt="Recording a map by walking: Entrance, kitchen, bedroom" width="200">
+  <img src="docs/screenshots/maps.jpg" alt="Map tab: build a map from a floor-plan photo or by walking" width="170">
   &nbsp;
-  <img src="docs/screenshots/sign-in.jpg" alt="Sign-in screen" width="200">
+  <img src="docs/screenshots/record-map.jpg" alt="Recording a map by walking: Entrance, kitchen, bedroom" width="170">
+  &nbsp;
+  <img src="docs/screenshots/sign-in.jpg" alt="Sign-in screen" width="170">
 </p>
-<p align="center"><sub>Indoor guidance with live obstacle detection · building maps · recording a map by walking · sign-in</sub></p>
+<p align="center"><sub>Indoor guidance with live obstacle detection · outdoor walking navigation · building maps · recording a map by walking · sign-in</sub></p>
 
 ## Contents
 
@@ -194,7 +196,12 @@ Detectors **never speak directly**:
 - **Tracking.** [`RouteTracker`](app/src/main/java/com/example/drishya/navigation/RouteTracker.kt) snaps each GPS fix onto the route and emits events: turn warnings and turn calls (by distance *along* the route, like turn-by-turn apps), arrival, off-route, wrong way, and GPS lost. GPS runs at one fix per second during a route and every five seconds otherwise, to save battery.
 - **Phrasing.** [`GuidancePhraser`](app/src/main/java/com/example/drishya/navigation/GuidancePhraser.kt) turns events into walker-relative speech: always left, right, ahead and behind, never compass directions.
 - **Indoor ↔ outdoor.** [`EnvironmentDetector`](app/src/main/java/com/example/drishya/navigation/EnvironmentDetector.kt) decides whether you are inside. [`JourneyCoordinator`](app/src/main/java/com/example/drishya/navigation/JourneyCoordinator.kt) stitches an indoor leg to the exit onto a street leg. [`NavigationEngine`](app/src/main/java/com/example/drishya/navigation/NavigationEngine.kt) orchestrates both.
-- A Google Maps view ([`OutdoorNavScreen`](app/src/main/java/com/example/drishya/ui/outdoor/OutdoorNavScreen.kt)) opens by itself when a street route starts, for a sighted companion.
+- A Google Maps view ([`OutdoorNavScreen`](app/src/main/java/com/example/drishya/ui/outdoor/OutdoorNavScreen.kt)) opens by itself when a street route starts, for a sighted companion. It shows the next instruction and its distance, the time left and arrival time, and buttons for an overview, re-centring and stopping.
+
+<p align="center">
+  <img src="docs/screenshots/outdoor-navigation.jpg" alt="Outdoor walking navigation to Nava Nalanda Central Library: 314 m, continue to your destination, 4 min, arrive 10:56 am" width="260">
+  <br><sub>Walking to a campus library: 314 m and 4 minutes to go, with the route followed on the map</sub>
+</p>
 
 ### 6. Building indoor maps
 
