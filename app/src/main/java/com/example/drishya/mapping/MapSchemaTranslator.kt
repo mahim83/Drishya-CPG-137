@@ -36,7 +36,9 @@ object MapSchemaTranslator {
         /** Which destination the corridor leaving the anchor points toward ("forward"). */
         val forwardHint: String?,
         /** True when the user supplied a real measurement and coordinates were rescaled. */
-        val scaleApplied: Boolean = false
+        val scaleApplied: Boolean = false,
+        /** The AI's name for the place (its printed title, or a short description), if any. */
+        val aiName: String? = null
     )
 
     /**
@@ -223,7 +225,8 @@ object MapSchemaTranslator {
             prunedNames = prunedNames,
             anchorName = anchor.displayName,
             forwardHint = forwardHint(validated, anchor.id),
-            scaleApplied = scaleApplied
+            scaleApplied = scaleApplied,
+            aiName = MapNaming.clean(root.optString("name", ""))
         )
     }
 

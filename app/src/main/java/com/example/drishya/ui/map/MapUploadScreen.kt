@@ -228,10 +228,11 @@ fun RenderMapTab(
                                     // proportions, and the success card says distances are
                                     // estimates so the route gets verified on foot.
                                     val translation = MapSchemaTranslator.translate(result.rawModelJson)
-                                    val mapName = "${translation.anchorName} · " +
-                                        "${translation.locationNames.size} places · " +
-                                        java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
-                                            .format(java.util.Date())
+                                    val mapName = com.example.drishya.mapping.MapNaming.choose(
+                                        aiName = translation.aiName,
+                                        fileName = displayNameOf(context, uri),
+                                        nowMs = System.currentTimeMillis()
+                                    )
                                     val saved = MapStore.saveToLibrary(
                                         context, translation.mapJson, mapName,
                                         sourceImage = imageBytes
@@ -239,11 +240,11 @@ fun RenderMapTab(
                                     if (!MapStore.activateFromLibrary(context, saved.id)) {
                                         throw IllegalStateException("could not save the map file")
                                     }
-                                    translation
+                                    translation to mapName
                                 }
                             }
                             outcome.fold(
-                                onSuccess = { t ->
+                                onSuccess = { (t, mapName) ->
                                     savedMaps = MapStore.listLibrary(context)
                                     activeMapId = MapStore.activeMapId(context)
                                     val places = t.locationNames.joinToString(", ")
@@ -253,15 +254,14 @@ fun RenderMapTab(
                                     val scaleNote = if (t.scaleApplied) ""
                                     else "\nDistances are AI estimates — walk the main route once to verify."
                                     state = IngestState.Done(
-                                        "Map installed with ${t.locationNames.size} locations:\n$places$prunedNote" +
+                                        "Map installed: $mapName\n${t.locationNames.size} locations:\n$places$prunedNote" +
                                             "\n\nStart navigation standing at the ${t.anchorName}$forward.$scaleNote",
                                         isError = false
                                     )
-                                    onSpeak(
-                                        "New map installed. It contains: $places. " +
-                                            "To navigate, start at the ${t.anchorName}$forward." +
-                                            if (t.scaleApplied) "" else " Distances are estimates."
-                                    )
+                                    // Just the outcome and the name. The room list, where to stand
+                                    // and the distance caveat stay on screen for the helper setting
+                                    // it up; read aloud they were a monologue.
+                                    onSpeak("New map installed: $mapName.")
                                     onMapInstalled()
                                 },
                                 onFailure = { e ->
@@ -1174,6 +1174,15 @@ private fun decodePreview(context: Context, uri: Uri): Bitmap? = try {
  * from modern phones are 10MP+; the model doesn't need that, and shrinking cuts
  * upload time and free-tier token usage dramatically.
  */
+/** The picked file's name as the user sees it ("college_plan.png"), or null. */
+private fun displayNameOf(context: Context, uri: Uri): String? = try {
+    context.contentResolver.query(
+        uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
+    )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+} catch (e: Exception) {
+    null
+}
+
 private fun loadUploadableJpeg(context: Context, uri: Uri): ByteArray? = try {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }

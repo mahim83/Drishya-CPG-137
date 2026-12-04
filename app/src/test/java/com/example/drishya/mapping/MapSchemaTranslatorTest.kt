@@ -76,6 +76,13 @@ class MapSchemaTranslatorTest {
     }
 
     @Test
+    fun `reads the AI's name for the place, and has none when the AI gave none`() {
+        val named = geminiResponse.replaceFirst("{", "{ \"name\": \"COLLEGE BLOCK C\",")
+        assertEquals("College Block C", MapSchemaTranslator.translate(named).aiName)
+        assertNull(MapSchemaTranslator.translate(geminiResponse).aiName)
+    }
+
+    @Test
     fun `tolerates markdown fences and chatter around the json`() {
         val wrapped = "Here is your map!\n```json\n$geminiResponse\n```\nEnjoy."
         val result = MapSchemaTranslator.translate(wrapped)

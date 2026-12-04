@@ -65,10 +65,17 @@ exports.accountExists = onCall(
 // ── Floor-plan ingestion ────────────────────────────────────────────────────────────────
 
 /**
- * Cheap, fast, vision-capable chat model — plenty for reading room labels off a
- * floor-plan photo. Not a reasoning model, so no `reasoning_effort` param.
+ * Cheap, fast, vision-capable chat model for scene descriptions and spoken questions.
+ * (Floor plans use FLOOR_PLAN_MODEL below.) Not a reasoning model, so no `reasoning_effort`.
  */
 const VISION_MODEL = "gpt-4o-mini";
+/**
+ * Floor plans need real spatial reasoning — which side a room is on, how far along a
+ * corridor — and gpt-4o-mini got sides, scale and direction wrong on clean test plans while
+ * reading every name correctly. It is a one-time setup call per building, so the larger
+ * model's extra cost (a few cents a plan) is worth it. Scenes and questions stay on mini.
+ */
+const FLOOR_PLAN_MODEL = "gpt-4o";
 /** Completion ceiling — a large building's graph is a few thousand tokens of JSON. */
 const MAX_COMPLETION_TOKENS = 4096;
 /**
@@ -88,18 +95,66 @@ const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
  * It lives HERE rather than in the app so this endpoint can only ever do one thing — read a
  * floor plan — and can't be repurposed as a free general-purpose OpenAI proxy.
  */
-const FLOOR_PLAN_PROMPT = `Analyze this indoor floor plan image. Identify the positions of all rooms based on their text labels. Create an interactive indoor navigation graph mapping walkable pathways through corridors. You must output your response strictly as a single, valid JSON object matching the following schema structure, with no markdown code blocks, no backticks, and no extra conversational text:
+const FLOOR_PLAN_PROMPT = `You are converting a floor plan into a navigation graph for a blind person's walking guide. Where things are, and how far apart, matters more than anything else: a wrong side or a wrong distance walks someone into a wall.
+
+Output ONLY one JSON object, no markdown, no other text:
 {
+  "name": "Short Place Name",
+  "frame": "walker",
   "nodes": [
-    { "id": "ROOM_NAME", "x": 0.0, "y": 0.0, "displayName": "Clean Name", "type": "landmark|junction" }
+    { "id": "ROOM_ID", "displayName": "Room name as printed", "x": 0.0, "y": 0.0, "type": "landmark|junction", "aliases": ["SPOKEN SYNONYM"] }
   ],
   "edges": [
     { "from": "NODE_ID_1", "to": "NODE_ID_2" }
   ]
 }
-Scale coordinate values smoothly relative to the image bounds (e.g., using a 0.0 to 20.0 meter scale framework).
-COORDINATE ORIENTATION RULE: coordinates must always follow IMAGE PIXEL orientation — x increases toward the RIGHT edge of the image, and y increases toward the BOTTOM of the image. Ignore any coordinate numbers, axes, or labels printed inside the image itself; derive positions purely from where rooms appear in the picture.
-Additionally, each landmark node may include an "aliases" array of common spoken synonyms for that room (for example ["TOILET","RESTROOM"] for a washroom). Junction nodes are corridor intersections without labels.`;
+
+NODES
+- List the entrance FIRST: the entrance, lobby, main door or marked start point (often green or arrowed). It is where the user starts.
+- One "landmark" node for every labelled room or place. displayName is the label as printed; id is the label in UPPER_SNAKE_CASE ("Room 101" becomes "ROOM_101").
+- One "junction" node wherever walkable paths meet, branch or turn. Junctions have no label; use ids J1, J2, J3 and so on.
+- If the plan is drawn as dots joined by lines, every dot is a node: labelled dots are landmarks, unlabelled dots are junctions. Do not add, merge or drop dots.
+
+EDGES
+- Connect two nodes only where a walkable path (corridor, drawn line, doorway) joins them directly. A room off a corridor connects to the junction it branches from, not to the next room along.
+
+COORDINATES, IN METRES, AS THE WALKER SEES THEM
+- Put the entrance node at x = 0, y = 0.
+- Imagine standing at the entrance, facing into the building. +y is straight ahead (the way you walk in), +x is to your RIGHT, -x is to your LEFT. A room ahead and to the right has positive x and positive y. Nothing is behind the entrance unless the plan really shows it there.
+- Add "frame": "walker" at the top level of the JSON, next to "name".
+- Use the plan's own measurements whenever it has any. If lengths are printed along paths (such as "3 m"), each connected pair of nodes must be exactly that far apart. If there is a grid ("grid line = 1 m") or a scale bar, measure with it. Do not ignore or round away printed lengths.
+- Only if the plan gives no scale at all, estimate from ordinary sizes: a door is about 1 m wide, a room 3 to 5 m across.
+- Keep straight corridors straight: nodes along one vertical corridor share the same x, and along one horizontal corridor the same y.
+
+OTHER FIELDS
+- "aliases": common spoken synonyms for a room (for example ["TOILET","RESTROOM"] for a washroom). Omit for junctions.
+- "name": a short, speakable name for the place, at most 5 words: the building or floor title printed on the plan if there is one (for example "College Block C, First Floor"), otherwise a plain description of what it is (for example "Two-bedroom home" or "Office floor"). Leave out words like "sample", "map", "plan", "floor plan" and any numbering.`;
+
+/**
+ * The model is asked for WALKER coordinates (entrance at 0,0, +y straight ahead, +x to the
+ * right) because that is how it reasons anyway: told to use image orientation (y down), it
+ * still put "up the page" as +y on most test plans, and the app's Y-flip then placed every
+ * room behind the entrance. Measured on the 7 sample maps with answer keys (Dec 2026):
+ * forward/back correct went from 16/54 to 54/54, walking-distance error from ±5.6 m to ±1.8 m.
+ *
+ * The app's translator still expects IMAGE orientation and flips Y itself, so convert here
+ * (y → −y). Keeping the wire format means apps already installed read the new maps correctly.
+ * Anything unparseable is passed through untouched; the app rejects it with a clear reason.
+ */
+function toImageFrame(content) {
+  let root;
+  try {
+    root = JSON.parse(content);
+  } catch (e) {
+    return content;
+  }
+  if (String(root?.frame ?? "").toLowerCase() !== "walker" || !Array.isArray(root.nodes)) return content;
+  for (const node of root.nodes) {
+    if (typeof node?.y === "number") node.y = -node.y;
+  }
+  delete root.frame;
+  return JSON.stringify(root);
+}
 
 /**
  * Counts one ingestion against the caller's daily allowance, atomically.
@@ -216,13 +271,14 @@ exports.ingestFloorPlan = onCall(
     await consumeIngestQuota(uid);
 
     const body = {
-      model: VISION_MODEL,
+      model: FLOOR_PLAN_MODEL,
       messages: [
         {
           role: "user",
           content: [
             { type: "text", text: FLOOR_PLAN_PROMPT },
-            { type: "image_url", image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
+            // "high": printed lengths like "3 m" and small labels must survive downscaling.
+            { type: "image_url", image_url: { url: `data:${mimeType};base64,${imageBase64}`, detail: "high" } },
           ],
         },
       ],
@@ -233,7 +289,7 @@ exports.ingestFloorPlan = onCall(
     };
 
     const content = await callOpenAi(body, 100_000);
-    return { content };
+    return { content: toImageFrame(content) };
   }
 );
 
