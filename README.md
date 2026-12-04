@@ -21,7 +21,7 @@
 
 Drishya ("vision" in Hindi) is an Android app for someone who can't look at a screen. It runs with the phone in a pocket or on a lanyard and talks to its user. The camera spots obstacles, faces and text. The app gives spoken turn-by-turn directions inside buildings and on the street, and it can build an indoor map from a walk or from a photo of a floor plan.
 
-It was built as capstone project **CPG-137**.
+It was built as capstone project **CPG-137** by the [team listed below](#team).
 
 <p align="center">
   <img src="docs/screenshots/navigation.jpg" alt="Indoor navigation: Turn left, 3 meters to Washroom, with a person detected 4.1 m ahead" width="170">
@@ -59,6 +59,7 @@ It was built as capstone project **CPG-137**.
 - [Results](#results)
 - [Status and limitations](#status-and-limitations)
 - [Further documentation](#further-documentation)
+- [Team](#team)
 - [Licence](#licence)
 
 ## The problem
@@ -212,7 +213,7 @@ There are two ways to make a map of a new building:
 | **Walk it** | Say *"start mapping"*, walk, say *"mark kitchen"* at each room, then *"finish mapping"*. [`MapRecorder`](app/src/main/java/com/example/drishya/mapping/MapRecorder.kt) records the path and builds the graph, routing along the corridor rather than through other rooms. | Your own steps and compass heading |
 | **Photograph a floor plan** | In the **MAP** tab, pick a photo of the plan. The `ingestFloorPlan` Cloud Function sends it to GPT-4o. [`MapSchemaTranslator`](app/src/main/java/com/example/drishya/mapping/MapSchemaTranslator.kt) converts the reply into a Drishya map, named from the plan's title. | The plan's scale, as read by the model |
 
-[`MapStore`](app/src/main/java/com/example/drishya/mapping/MapStore.kt) keeps a library of maps on the phone, so you can switch between buildings or go back to the demo map. A static viewer in [`website/floor-plan.html`](website/floor-plan.html) (Firebase Hosting) draws a map for checking.
+[`MapStore`](app/src/main/java/com/example/drishya/mapping/MapStore.kt) keeps a library of maps on the phone, so you can switch between buildings or go back to the demo map.
 
 ### 7. Cloud backend
 
@@ -254,7 +255,7 @@ These came from field testing and are kept on purpose:
 | On-device ML | TensorFlow Lite 2.17: YOLOv8n (80 COCO classes), MobileFaceNet, openWakeWord. ML Kit: face detection, text recognition (Latin + Devanagari) |
 | Voice | openWakeWord ("Hey Jarvis"), Android SpeechRecognizer, Android TextToSpeech (English + Hindi) |
 | Navigation | A* on indoor graphs, step-based dead reckoning, Google Routes / Places / Geocoding, OSRM fallback, Google Maps SDK + Maps Compose |
-| Cloud | Firebase Auth, Cloud Firestore, Cloud Functions (Node 22), Firebase Hosting, Google Cloud Vision |
+| Cloud | Firebase Auth, Cloud Firestore, Cloud Functions (Node 22), Google Cloud Vision |
 | AI | OpenAI GPT-4o (floor plans), GPT-4o-mini (scene descriptions, questions), called only from Cloud Functions |
 | Build & test | Gradle (Kotlin DSL), R8, JUnit 4, kotlinx-coroutines-test, Compose UI test |
 
@@ -282,7 +283,7 @@ These came from field testing and are kept on purpose:
 5. **Optional: deploy the cloud side.** This powers floor-plan reading, scene descriptions and questions.
    ```bash
    firebase functions:secrets:set OPENAI_API_KEY
-   firebase deploy --only functions,firestore:rules,hosting
+   firebase deploy --only functions,firestore:rules
    ```
 
 > 🔒 `local.properties`, `google-services.json`, `.env` files and keystores are gitignored. Never commit them.
@@ -310,7 +311,6 @@ These came from field testing and are kept on purpose:
 │   ├── src/test/         JVM unit tests
 │   └── src/androidTest/  Instrumented UI test
 ├── functions/            Firebase Cloud Functions (floor plans, scene, assistant, sign-up check)
-├── website/              Floor-plan viewer (Firebase Hosting)
 ├── docs/screenshots/     Screenshots used in this README
 ├── firestore.rules       Firestore security rules
 ├── USER_GUIDE.md         Every voice command, for users and helpers
@@ -366,6 +366,18 @@ Drishya is a working prototype. Its developers have tested it on their own phone
 | [USER_GUIDE.md](USER_GUIDE.md) | Every voice command: what to say, what Drishya does, what to do next |
 | [TESTING.md](TESTING.md) | A round-by-round test script for a real phone |
 | [FIREBASE_GUIDE.md](FIREBASE_GUIDE.md) | Setting up the Firebase project |
+
+## Team
+
+Capstone project **CPG-137**:
+
+| Name | Roll number |
+|---|---|
+| Saniya Arora | 102303952 |
+| Eshika | 102303954 |
+| Mahim Katiyar | 102303958 |
+| Swapnil Rao | 102303959 |
+| Kanika | 102313062 |
 
 ## Licence
 
