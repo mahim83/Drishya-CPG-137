@@ -388,4 +388,58 @@ class MapRecorderTest {
         assertEquals("KITCHEN", MapRecorder.sanitizeId("  Kitchen  "))
         assertEquals("ROOM_2", MapRecorder.sanitizeId("Room #2"))
     }
+
+    // ── Rooms off a shared corridor ──
+    //
+    // The ordinary way to record a hostel: walk the corridor, step INTO each room, mark it,
+    // step back out. Each leg (room → corridor → next room) is a Z whose corridor strays
+    // only ~1.5 m from the room-to-room line, so the corners were simplified away and the
+    // rooms were joined by diagonals through the walls; and the corridor point walked on
+    // every leg became a separate node each time, so routes detoured through every room
+    // marked earlier.
+
+    private val west = (-PI / 2).toFloat()
+
+    /** Entrance, then rooms off a corridor every 3 m: left, right, left, right, stairs ahead. */
+    private fun recordHostelWalkingIntoRooms(): IndoorMap {
+        recorder.start("Entrance")
+        walk(5, north); walk(7, west); recorder.mark("Common Room"); walk(7, east)
+        walk(5, north); walk(5, east); recorder.mark("Room 101"); walk(5, west)
+        walk(5, north); walk(5, west); recorder.mark("Room 102"); walk(5, east)
+        walk(5, north); walk(5, east); recorder.mark("Washroom"); walk(5, west)
+        walk(5, north); recorder.mark("Stairs")
+        return IndoorMap(recorder.finish())
+    }
+
+    private fun roomsOnRoute(map: IndoorMap, from: String, to: String): List<String> {
+        val path = com.example.drishya.navigation.PathFinder.findPath(map, from, to)
+            ?: throw AssertionError("no route $from -> $to")
+        return path.drop(1).dropLast(1).filter { !it.hidden }.map { it.id }
+    }
+
+    @Test
+    fun `rooms off a corridor are reached along the corridor, not through other rooms`() {
+        val map = recordHostelWalkingIntoRooms()
+        for (room in listOf("COMMON_ROOM", "ROOM_101", "ROOM_102", "WASHROOM", "STAIRS")) {
+            assertEquals("route to $room passes through rooms", emptyList<String>(), roomsOnRoute(map, "ENTRANCE", room))
+        }
+        assertEquals(emptyList<String>(), roomsOnRoute(map, "ROOM_101", "ROOM_102"))
+    }
+
+    @Test
+    fun `rooms off a corridor are never joined by a diagonal through the wall`() {
+        val map = recordHostelWalkingIntoRooms()
+        val rooms = listOf("COMMON_ROOM", "ROOM_101", "ROOM_102", "WASHROOM")
+        for (a in rooms) for (b in rooms) {
+            assertFalse("$a joined straight to $b", map.adjacency[a]?.contains(b) == true)
+        }
+    }
+
+    @Test
+    fun `a corridor point walked on several legs becomes one shared junction`() {
+        val map = recordHostelWalkingIntoRooms()
+        // One junction per side-room doorway (y = 3, 6, 9, 12), however often it was walked.
+        assertEquals(4, map.nodes.values.count { it.hidden })
+    }
+
 }

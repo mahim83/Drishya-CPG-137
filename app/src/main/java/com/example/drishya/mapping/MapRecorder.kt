@@ -474,32 +474,86 @@ class MapRecorder {
             edgesArray.put(JSONArray().put(a).put(b))
         }
 
+        // ── Corners are SHARED across legs ──
+        //
+        // Recording a corridor with rooms off it means walking the same corridor point on
+        // leg after leg: into the common room, back out through the junction, on to room
+        // 101. Giving each leg its own copy of that junction made the graph a chain in
+        // walking order, so the route to room 101 went INTO the common room and out again.
+        // And a room → corridor → next-room leg is a Z whose corridor strays only ~1.5 m
+        // from the room-to-room line, so simplification alone dropped its corners and joined
+        // the rooms by a diagonal through the wall.
+        //
+        // So: points an earlier leg found, and marked places a walk goes right past, are
+        // kept on every leg that passes through them (as the SAME node); simplification then
+        // runs between those, and a new corner landing on an existing one reuses it.
+        val junctions = ArrayList<Triple<String, Float, Float>>() // id, x, y
+
+        fun nearestJunction(p: FloatArray): Triple<String, Float, Float>? =
+            junctions.filter { (_, jx, jy) -> distanceBetween(p, jx, jy) <= JUNCTION_MERGE_M }
+                .minByOrNull { (_, jx, jy) -> distanceBetween(p, jx, jy) }
+
         val legged = HashSet<Pair<String, String>>()
         for (leg in legs) {
             val from = marks[leg.from] ?: continue
             val to = marks[leg.to] ?: continue
             legged.add(leg.from to leg.to)
+            val points = leg.points
 
-            val corners = simplify(leg.points, SIMPLIFY_TOLERANCE_M)
-                // The endpoints are the marks themselves; anything hugging them adds a node
-                // without adding shape.
-                .filter {
-                    distanceBetween(it, from.x, from.y) > WAYPOINT_MIN_GAP_M &&
-                        distanceBetween(it, to.x, to.y) > WAYPOINT_MIN_GAP_M
+            // The endpoints are the marks themselves; anything hugging them adds a node
+            // without adding shape.
+            fun clearOfEnds(p: FloatArray) =
+                distanceBetween(p, from.x, from.y) > WAYPOINT_MIN_GAP_M &&
+                    distanceBetween(p, to.x, to.y) > WAYPOINT_MIN_GAP_M
+
+            // Pass-throughs: for each known node, the point of this walk closest to it.
+            val passedThrough = HashMap<Int, String>() // point index → node id
+            val known = junctions.map { (id, jx, jy) -> Triple(id, floatArrayOf(jx, jy), JUNCTION_MERGE_M) } +
+                marks.values.filter { it.id != from.id && it.id != to.id }
+                    .map { Triple(it.id, floatArrayOf(it.x, it.y), WAYPOINT_MIN_GAP_M) }
+            for ((id, at, radius) in known) {
+                val closest = points.indices.minByOrNull { distanceBetween(points[it], at[0], at[1]) } ?: continue
+                val p = points[closest]
+                if (distanceBetween(p, at[0], at[1]) <= radius && clearOfEnds(p) && closest !in passedThrough) {
+                    passedThrough[closest] = id
                 }
-                .take(MAX_WAYPOINTS_PER_LEG)
+            }
+
+            val keep = BooleanArray(points.size)
+            if (points.isNotEmpty()) {
+                keep[0] = true
+                keep[points.size - 1] = true
+            }
+            passedThrough.keys.forEach { keep[it] = true }
+            val anchors = keep.indices.filter { keep[it] }
+            for (k in 0 until anchors.size - 1) {
+                simplifyRange(points, anchors[k], anchors[k + 1], SIMPLIFY_TOLERANCE_M, keep)
+            }
 
             var previous = leg.from
-            for (corner in corners) {
-                val id = "WAY_${++waypointCount}"
-                nodesArray.put(
-                    JSONObject()
-                        .put("id", id)
-                        .put("displayName", "Corner")
-                        .put("x", Math.round(corner[0] * 100.0) / 100.0)
-                        .put("y", Math.round(corner[1] * 100.0) / 100.0)
-                        .put("hidden", true)
-                )
+            var newOnThisLeg = 0
+            for (i in 1 until points.size - 1) {
+                if (!keep[i]) continue
+                val p = points[i]
+                val id = passedThrough[i] ?: run {
+                    if (!clearOfEnds(p)) return@run null
+                    nearestJunction(p)?.first ?: run {
+                        if (newOnThisLeg >= MAX_WAYPOINTS_PER_LEG) return@run null
+                        newOnThisLeg++
+                        val created = "WAY_${++waypointCount}"
+                        junctions.add(Triple(created, p[0], p[1]))
+                        nodesArray.put(
+                            JSONObject()
+                                .put("id", created)
+                                .put("displayName", "Corner")
+                                .put("x", Math.round(p[0] * 100.0) / 100.0)
+                                .put("y", Math.round(p[1] * 100.0) / 100.0)
+                                .put("hidden", true)
+                        )
+                        created
+                    }
+                } ?: continue
+                if (id == previous) continue
                 addEdge(previous, id)
                 previous = id
             }
@@ -543,8 +597,18 @@ class MapRecorder {
          */
         private const val SIMPLIFY_TOLERANCE_M = 1.5f
 
-        /** A corner this close to a mark adds a node without adding shape. */
+        /**
+         * A corner this close to a mark adds a node without adding shape. Also how close a
+         * walk must pass a marked place (a door on the corridor) to be routed through it.
+         */
         private const val WAYPOINT_MIN_GAP_M = 1.0f
+
+        /**
+         * Corners this close together are the same corridor point walked again, and become
+         * one shared junction. Same allowance as [REVISIT_RADIUS_M]: the dead-reckoning
+         * drift between two passes that the recorder already treats as "the same place".
+         */
+        private const val JUNCTION_MERGE_M = REVISIT_RADIUS_M
 
         /** Guards against a wandering recording burying one leg in waypoints. */
         private const val MAX_WAYPOINTS_PER_LEG = 8
