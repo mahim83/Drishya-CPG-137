@@ -237,11 +237,23 @@ class AnnouncerPolicyTest {
         world.noteFaces(listOf(namedFace(trackId = 1)))
         assertNotNull(policy.tick(navigating = false))
 
-        now += 6000L // past reappear gap, inside main cooldown
+        now += 16_000L // past reappear gap, inside main cooldown
         world.noteFaces(listOf(namedFace(trackId = 2))) // NEW track = re-entered view
         val again = policy.tick(navigating = false)
         assertNotNull(again)
         assertTrue(again!!.text.contains("Rahul"))
+    }
+
+    @Test
+    fun `a face the tracker briefly lost is not named again seconds later`() {
+        // Field log: "Shantanu is nearby" twice in 7 s — the phone moved, the tracker gave the
+        // same face a new id, and a 5 s re-appear gap let it through.
+        world.noteFaces(listOf(namedFace(trackId = 1)))
+        assertNotNull(policy.tick(navigating = false))
+
+        now += 7_000L
+        world.noteFaces(listOf(namedFace(trackId = 2)))
+        assertNull(policy.tick(navigating = false))
     }
 
     @Test

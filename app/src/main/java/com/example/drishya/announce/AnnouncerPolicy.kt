@@ -403,7 +403,13 @@ class AnnouncerPolicy(
         private const val SOFT_EARCON_COOLDOWN_MS = 8_000L
 
         private const val FACE_COOLDOWN_MS = 20_000L
-        private const val FACE_REAPPEAR_GAP_MS = 5_000L
+        /**
+         * A known person who leaves view and comes back is named again after this long. It
+         * was 5 s, and the face tracker hands out a NEW track id whenever it loses a face for
+         * a moment (the phone moves), so a person who never left was named twice in 7 s —
+         * "Shantanu is nearby" back to back (field log, Dec 2026).
+         */
+        private const val FACE_REAPPEAR_GAP_MS = 15_000L
         private const val FACE_TTL_MS = 4_000L
         private const val UNKNOWN_FACE_COOLDOWN_MS = 180_000L
     }
