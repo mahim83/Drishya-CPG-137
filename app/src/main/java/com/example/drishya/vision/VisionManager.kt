@@ -363,6 +363,13 @@ class VisionManager private constructor(private val context: Context) {
     /**
      * Retrieves the closest obstacle detected by TFLite.
      */
+    /**
+     * Every object the detector saw in a frame processed at or after [sinceMs], or null if
+     * none has been processed since then (camera not running, or not yet).
+     */
+    fun getRecentObjects(sinceMs: Long): List<SeenObject>? =
+        if (objectDetector.latestSeenAt >= sinceMs) objectDetector.latestSeen else null
+
     fun getLatestObstacle(): DetectionResult? {
         return latestObstacle
     }

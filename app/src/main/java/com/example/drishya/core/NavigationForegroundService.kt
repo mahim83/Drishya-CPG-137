@@ -178,6 +178,9 @@ class NavigationForegroundService : LifecycleService() {
     /** How long a read may take before the user is told it is still working. */
     private val SLOW_READ_NOTICE_MS = 2_500L
 
+    /** The detector runs every ~0.6 s; past this the camera isn't producing frames. */
+    private val OBJECTS_WAIT_MS = 2_500L
+
     /** Length of the "listening" earcon, plus a margin, before muting its stream. */
     private val WAKE_EARCON_MS = 170L
 
@@ -1041,11 +1044,19 @@ class NavigationForegroundService : LifecycleService() {
             return
         }
 
-        // "What scene is in front of me" / "what is in front of me": a full AI description
-        // of the camera view (Seeing-AI style). Like reading, it answers when the network
-        // does; the object detector is the fallback when it can't.
-        if (classifiedToken == "DESCRIBE_SCENE" || classifiedToken == "WHAT_IS_IN_FRONT") {
+        // "What SCENE is in front of me" / "describe the scene" / "what do you see": a full AI
+        // description of the camera view (OpenAI, via describeScene). Like reading, it answers
+        // when the network does; the object detector is the fallback when it can't.
+        if (classifiedToken == "DESCRIBE_SCENE") {
             handleDescribeScene()
+            return
+        }
+
+        // "What OBJECT is in front of me" / "what's in front of me" / "any objects": the
+        // on-device YOLO model names what it sees — instant, offline, no API call. The
+        // product owner's split: objects on the phone, scenes from the AI.
+        if (classifiedToken == "WHAT_IS_IN_FRONT") {
+            handleWhatObjects()
             return
         }
 
@@ -1847,6 +1858,40 @@ class NavigationForegroundService : LifecycleService() {
             speakerManager.cancelQueuedByKey("scene_slow")
             firebaseManager.addLog(type = "SCENE_DESCRIPTION", description = reply.take(120))
             answer(reply, SpeechPriority.READING)
+            goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
+        }
+    }
+
+    /**
+     * Names the objects in front of the camera using the on-device detector only: no photo
+     * leaves the phone and no API is called. Waits for a frame processed AFTER the question,
+     * so the answer describes where the camera points now, not a second ago.
+     */
+    private fun handleWhatObjects() {
+        if (DrishyaState.requestOcrFrame == null) {
+            VoiceLog.record(VoiceLog.Stage.ACTION, "no camera bound for objects; starting one")
+            visionManager.startCamera(this)
+        }
+        val askedAt = System.currentTimeMillis()
+        lifecycleScope.launch {
+            var objects: List<com.example.drishya.vision.SeenObject>? = null
+            while (objects == null && System.currentTimeMillis() - askedAt < OBJECTS_WAIT_MS) {
+                delay(150L)
+                objects = visionManager.getRecentObjects(askedAt)
+            }
+            val tookMs = System.currentTimeMillis() - askedAt
+            val reply = if (objects == null) {
+                VoiceLog.record(VoiceLog.Stage.FAILURE, "no detector frame within ${OBJECTS_WAIT_MS}ms")
+                "The camera isn't ready yet. Ask again in a moment."
+            } else {
+                VoiceLog.record(
+                    VoiceLog.Stage.API,
+                    "objects on-device in ${tookMs}ms: ${objects.joinToString { it.label }.ifEmpty { "none" }}"
+                )
+                com.example.drishya.vision.ObjectInventory.describe(objects)
+            }
+            firebaseManager.addLog(type = "OBJECTS", description = reply.take(120))
+            answer(reply, SpeechPriority.DIRECT_ANSWER)
             goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
         }
     }

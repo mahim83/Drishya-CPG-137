@@ -240,6 +240,15 @@ class YoloObjectDetector(private val context: Context) {
         }
     }
 
+    /** Every object (any class) from the most recent frame, and when that frame ran. */
+    @Volatile
+    var latestSeen: List<SeenObject> = emptyList()
+        private set
+
+    @Volatile
+    var latestSeenAt: Long = 0L
+        private set
+
     // Rolling latency stats, logged periodically — the ground truth for comparing
     // model candidates' real on-device cost (export dtype matters more than file size).
     private var inferenceCount = 0L
@@ -311,7 +320,9 @@ class YoloObjectDetector(private val context: Context) {
                 Log.d(TAG, "raw detection: %s %.2f (hazard=%b)"
                     .format(label, maxScore, HAZARD_HEIGHTS.containsKey(label)))
             }
-            val realHeight = HAZARD_HEIGHTS[label] ?: continue // not a hazard class → skip
+            // Every class is kept for "what objects are in front of me"; only hazard
+            // classes (those with a real-world height) can be RANGED and warned about.
+            val realHeight = HAZARD_HEIGHTS[label]
 
             var h = outputValue(output, 3, box)
             if (h > 2f) h /= inputSize // pixel-coordinate exports → normalize
@@ -333,13 +344,30 @@ class YoloObjectDetector(private val context: Context) {
             if (trueH <= 0.01f) continue
 
             // Pinhole: distance = realHeight / (2·tan(vFOV/2) · heightRatio), vFOV ≈ 65°.
-            val distance = (realHeight / (1.27f * trueH)).coerceIn(0.3f, 8.0f)
+            val distance = if (realHeight != null) {
+                (realHeight / (1.27f * trueH)).coerceIn(0.3f, 8.0f)
+            } else {
+                UNRANGED
+            }
             detections.add(
                 Candidate(label, maxScore, distance, trueCx, trueCy, trueW, trueH)
             )
         }
 
-        return nonMaxSuppression(detections).map {
+        // Everything the model is confident about, any class, for the on-device answer to
+        // "what objects are in front of me". Read by VisionManager.getRecentObjects.
+        latestSeen = nonMaxSuppression(detections, MAX_SEEN).map {
+            SeenObject(
+                label = it.label,
+                confidence = it.confidence,
+                horizontalOffset = ((it.cx - 0.5f) * 2f).coerceIn(-1f, 1f),
+                distanceM = it.distance.takeIf { d -> d != UNRANGED }
+            )
+        }
+        latestSeenAt = System.currentTimeMillis()
+
+        // Hazards only, exactly as before: NMS is per class, so filtering first changes nothing.
+        return nonMaxSuppression(detections.filter { it.distance != UNRANGED }, MAX_DETECTIONS).map {
             DetectionResult(
                 label = it.label,
                 confidence = it.confidence,
@@ -369,7 +397,7 @@ class YoloObjectDetector(private val context: Context) {
      * CONFIDENT box and discards only genuine duplicates of it, so distinct obstacles
      * survive and the winner is the one the model actually believes in.
      */
-    private fun nonMaxSuppression(candidates: List<Candidate>): List<Candidate> {
+    private fun nonMaxSuppression(candidates: List<Candidate>, limit: Int): List<Candidate> {
         val kept = ArrayList<Candidate>()
         for ((_, group) in candidates.groupBy { it.label }) {
             val survivors = ArrayList<Candidate>()
@@ -382,7 +410,7 @@ class YoloObjectDetector(private val context: Context) {
             kept.addAll(survivors)
         }
         // Nearest first: the announcer only ever cares about the closest few.
-        return kept.sortedBy { it.distance }.take(MAX_DETECTIONS)
+        return kept.sortedBy { it.distance }.take(limit)
     }
 
     /** Intersection over union of two centre/size boxes. */
@@ -457,6 +485,12 @@ class YoloObjectDetector(private val context: Context) {
         private const val DETECTION_DEBUG = true
 
         private const val CONFIDENCE_THRESHOLD = 0.45f
+
+        /** Distance placeholder for classes with no height prior: seen, but not ranged. */
+        private const val UNRANGED = Float.MAX_VALUE
+
+        /** Cap on the all-class list kept for "what objects are in front of me". */
+        private const val MAX_SEEN = 12
 
         /** Boxes overlapping more than this are the same object detected twice. */
         private const val NMS_IOU_THRESHOLD = 0.45f

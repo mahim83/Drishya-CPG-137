@@ -601,4 +601,25 @@ class IntentClassifierTest {
             )
         }
     }
+
+    // ── Field log, Dec 2026 ──
+
+    @Test
+    fun `front of me with its start clipped still asks what is in front`() {
+        assertEquals("WHAT_IS_IN_FRONT", classify("front of me"))
+        assertEquals("WHAT_IS_IN_FRONT", classify("in front of me"))
+    }
+
+    @Test
+    fun `objects go to the on-device model, scenes go to the AI`() {
+        for (q in listOf("what object is in front of me", "what objects are in front of me",
+                         "what is in front of me", "what objects are around", "detect objects",
+                         // Field log, 4 Dec 2026: the "what" clipped off.
+                         "object is in front of me", "objectives in front of me")) {
+            assertEquals(q, "WHAT_IS_IN_FRONT", classify(q))
+        }
+        for (q in listOf("what scene is in front of me", "describe the scene", "what do you see")) {
+            assertEquals(q, "DESCRIBE_SCENE", classify(q))
+        }
+    }
 }

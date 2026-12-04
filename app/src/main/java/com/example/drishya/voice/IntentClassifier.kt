@@ -820,6 +820,16 @@ object IntentClassifier {
      * conversation ("…kuchh book detect ho jaaye", "object detection") — field log, 29 Nov.
      */
     private val IN_FRONT_PATTERN = Regex(
+        // "front of me" on its own is "what's in front of me" with the start clipped (field
+        // log, Dec 2026). Anchored to the whole phrase, so conversation can't trigger it.
+        // The opening "what" is the word most often clipped: "object is in front of me",
+        // "objectives in front of me" (field log, 4 Dec 2026). So any SHORT request (the
+        // caller checks) about what is "in front of me" counts, with or without it.
+        "\\bIN FRONT OF ME\\b|^\\s*FRONT OF ME\\b|" +
+        // Asking for OBJECTS by name — answered on the phone by the object model, while
+        // anything with SCENE in it is matched earlier and goes to the AI description.
+        "\\bWHAT OBJECTS?\\b|\\bDETECT (THE )?OBJECTS?\\b" +
+        "|\\bOBJECT(S|IVES)? (IS |ARE )?(IN FRONT|AROUND|NEAR ME|AHEAD|HERE)\\b|" +
         "\\b(WHAT'?S|WHAT IS|ANYTHING|ANY)\\b.*\\b(IN FRONT|AHEAD)\\b" +
             "|\\bANY (OBSTACLES?|OBJECTS?)\\b|\\bWHAT'?S THERE\\b|\\bCHECK (FOR )?(OBSTACLES|AHEAD)\\b"
     )
