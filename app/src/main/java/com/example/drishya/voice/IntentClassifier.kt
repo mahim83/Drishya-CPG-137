@@ -772,10 +772,17 @@ object IntentClassifier {
      * Shaped like a question (or a request for knowledge) and long enough to be one. Checked
      * LAST, after every command and destination, so "where am I" / "how far" / "where is the
      * washroom" keep their meaning and only what nothing else claimed goes to the assistant.
+     *
+     * Requests for knowledge don't always start with "tell ME": the field log has "tell
+     * something about India and Pakistan war" (and, said again, "something about India and
+     * Pakistan war") both heard word-perfect and both answered "Sorry, say that again". So
+     * any "tell …", "something about …", "information about/on …" and "let me know …" counts.
      */
     private val QUESTION_PATTERN = Regex(
         "^(WHAT|WHAT'?S|WHO|WHO'?S|WHOSE|WHEN|WHERE|WHERE'?S|WHY|HOW|HOW'?S|WHICH|IS|ARE|CAN|COULD" +
-            "|DO|DOES|DID|WILL|WOULD|SHOULD|TELL ME|EXPLAIN|DEFINE|ASK|SEARCH|GIVE ME|I WANT TO KNOW)\\b"
+            "|DO|DOES|DID|WILL|WOULD|SHOULD|TELL|EXPLAIN|DEFINE|ASK|SEARCH|GIVE ME|I WANT TO KNOW" +
+            "|LET ME KNOW|(?:SAY |TELL ME )?SOMETHING ABOUT|(?:SOME |MORE )?INFO(?:RMATION)? (?:ABOUT|ON)" +
+            "|FACTS ABOUT|DETAILS (?:ABOUT|OF|ON))\\b"
     )
 
     /**

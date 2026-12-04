@@ -395,7 +395,13 @@ class IntentClassifierTest {
             "tell me a joke",
             "explain how vaccines work",
             "how many people live in Mumbai",
-            "who won the cricket match yesterday"
+            "who won the cricket match yesterday",
+            // Field log, Dec 2026: heard word-perfect, answered "Sorry, say that again".
+            "tell something about India and Pakistan war",
+            "something about India and Pakistan war",
+            "tell us about the Taj Mahal",
+            "information about diabetes",
+            "let me know the weather tomorrow"
         )) {
             assertEquals(q, "${IntentClassifier.ASK_PREFIX}$q", classify(q))
         }
