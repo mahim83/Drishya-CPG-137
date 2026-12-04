@@ -2174,7 +2174,10 @@ class NavigationForegroundService : LifecycleService() {
         }
         val response = when (val result = mapRecorder.mark(rawName)) {
             is com.example.drishya.mapping.MapRecorder.MarkResult.Added -> {
-                val metres = result.distanceFromPreviousM.roundToInt()
+                // Rounded UP, the way IndoorRouter words "walk N meters": rounding to nearest
+                // made a 5.2 m leg confirm as "5 meters" while recording and then guide as
+                // "Walk 6 meters" on the same map (field log, Dec 2026).
+                val metres = kotlin.math.ceil(result.distanceFromPreviousM.toDouble()).toInt()
                 firebaseManager.addLog(
                     type = "MAPPING",
                     description = "Marked ${result.mark.displayName} at (%.1f, %.1f)".format(
@@ -2183,10 +2186,16 @@ class NavigationForegroundService : LifecycleService() {
                 )
                 // Reading the measured distance back is the user's only way to catch a
                 // bad stride estimate while they can still redo the walk.
-                if (metres > 0) {
-                    "${result.mark.displayName}. $metres meters. ${mapRecorder.markCount} places."
-                } else {
-                    "${result.mark.displayName}. ${mapRecorder.markCount} places."
+                //
+                // Kept short on purpose: the microphone is closed while this is spoken, and
+                // "kitchen. 4 meters. 3 places." left a ~4 s deaf gap after every mark, so the
+                // next "mark …" was often said into it and lost (field log, Dec 2026). The
+                // running count is still one question away: "how many places?".
+                val name = result.mark.displayName.replaceFirstChar { it.uppercaseChar() }
+                when {
+                    metres <= 0 -> "$name."
+                    metres == 1 -> "$name, 1 meter."
+                    else -> "$name, $metres meters."
                 }
             }
             is com.example.drishya.mapping.MapRecorder.MarkResult.Revisited ->

@@ -194,6 +194,7 @@ object IntentClassifier {
             if (mappingMode) {
                 val token = classify(rawText, destinationResolver)
                 if (token.startsWith(MARK_PLACE_PREFIX) || token in MAPPING_TOKENS) return token
+                misheardMarkName(rawText)?.let { return "$MARK_PLACE_PREFIX$it" }
             }
             if (followUpOpen) {
                 val token = classifyInState(rawText, state, destinationResolver)
@@ -478,6 +479,26 @@ object IntentClassifier {
         val token = match.groupValues.drop(1).firstOrNull { it.isNotBlank() } ?: return null
         return token.toIntOrNull() ?: ORDINALS[token]
     }
+
+    /**
+     * Recording only: "mark" with its first sound clipped. The mic reopens after each
+     * confirmation, and a user who starts speaking a moment too early loses the "m" — the
+     * recogniser returned "Ark kitchen" and the mark was dropped (field log, 4 Dec 2026).
+     * Only at the very start of the phrase, and only during a recording (the caller checks),
+     * so "mart" or "bark" in ordinary speech can never add a place.
+     */
+    internal fun misheardMarkName(text: String): String? {
+        val match = MISHEARD_MARK.find(text) ?: return null
+        var name = match.groupValues[2].trim().trim('.', ',', '?', '!')
+        for (filler in MARK_FILLERS) {
+            if (name.uppercase(Locale.US).startsWith(filler)) name = name.substring(filler.length).trim()
+        }
+        if (MAPPING_COMMAND_WORD_PATTERN.containsMatchIn(name.uppercase(Locale.US))) return null
+        return name.takeIf { it.length >= MIN_PLACE_QUERY_LENGTH }
+    }
+
+    private val MISHEARD_MARK =
+        Regex("^\\s*(ARK|MARG|MARC|MART|MAAK|MAK|MAC|BARK|MARKED|MARKS)\\s+(.+)$", RegexOption.IGNORE_CASE)
 
     /** Pulls the place name out of "mark this as the kitchen", preserving its casing. */
     private fun extractMarkName(upper: String, original: String): String? {

@@ -442,4 +442,14 @@ class MapRecorderTest {
         assertEquals(4, map.nodes.values.count { it.hidden })
     }
 
+    @Test
+    fun `marked names are saved with capitals, as the recogniser does not give them`() {
+        recorder.start("Entrance")
+        walk(5, north)
+        recorder.mark("washroom")
+        walk(5, east)
+        recorder.mark("room 101 OPD")
+        val names = recorder.marks().map { it.displayName }
+        assertEquals(listOf("Entrance", "Washroom", "Room 101 OPD"), names)
+    }
 }

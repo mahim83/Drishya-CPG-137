@@ -195,7 +195,10 @@ class MapRecorder {
     fun mark(rawName: String, aliases: List<String> = emptyList()): MarkResult {
         if (!recording) return MarkResult.Rejected("Recording is not running.")
 
-        val displayName = rawName.trim()
+        // The recogniser returns "kitchen", "room 101"; the map list and the screen should say
+        // "Kitchen", "Room 101". Only first letters are raised, so "OPD" and "iPhone" survive.
+        val displayName = rawName.trim().split(Regex("\\s+"))
+            .joinToString(" ") { w -> w.replaceFirstChar { it.uppercaseChar() } }
         if (displayName.isBlank()) return MarkResult.Rejected("That place needs a name.")
 
         val id = sanitizeId(displayName)

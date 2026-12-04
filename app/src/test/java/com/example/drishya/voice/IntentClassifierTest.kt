@@ -611,6 +611,26 @@ class IntentClassifierTest {
     // ── Field log, Dec 2026 ──
 
     @Test
+    fun `while recording, a mark with its first sound clipped still marks`() {
+        for ((heard, name) in listOf("Ark kitchen" to "kitchen", "marg bedroom" to "bedroom",
+                                     "Mart the library" to "library", "marks washroom" to "washroom")) {
+            assertEquals(heard, "${IntentClassifier.MARK_PLACE_PREFIX}$name",
+                IntentClassifier.resolveToken(heard, requireWakeWord = true, mappingMode = true))
+        }
+    }
+
+    @Test
+    fun `outside a recording, ark or mart never marks anything`() {
+        assertEquals("NO_WAKE_WORD", IntentClassifier.resolveToken("Ark kitchen", requireWakeWord = true))
+        assertEquals("NO_WAKE_WORD", IntentClassifier.resolveToken("mart near me", requireWakeWord = true))
+    }
+
+    @Test
+    fun `a misheard mark that is really a recording command is not a place`() {
+        assertEquals(null, IntentClassifier.misheardMarkName("ark recording"))
+    }
+
+    @Test
     fun `front of me with its start clipped still asks what is in front`() {
         assertEquals("WHAT_IS_IN_FRONT", classify("front of me"))
         assertEquals("WHAT_IS_IN_FRONT", classify("in front of me"))
