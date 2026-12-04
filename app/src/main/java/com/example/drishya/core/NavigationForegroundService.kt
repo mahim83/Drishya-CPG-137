@@ -1483,6 +1483,7 @@ class NavigationForegroundService : LifecycleService() {
     /** Distance phrased for the ear: kilometres past a point where metres stop meaning much. */
     private fun spokenDistance(metres: Float): String =
         if (metres >= 1000f) "%.1f kilometers".format(metres / 1000f)
+        else if (metres.roundToInt() <= 1) "1 meter"
         else "${metres.roundToInt()} meters"
 
     /** Reads out what is around the user, numbered so it can be chosen from by voice. */

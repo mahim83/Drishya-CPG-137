@@ -153,7 +153,8 @@ object GuidancePhraser {
         metres >= 1000.0 -> "%.1f kilometers".format(java.util.Locale.US, metres / 1000.0)
         metres >= 50.0 -> "${(metres / 10.0).roundToInt() * 10} meters"
         metres >= 20.0 -> "${(metres / 5.0).roundToInt() * 5} meters"
-        else -> "${metres.roundToInt().coerceAtLeast(1)} meters"
+        metres < 1.5 -> "1 meter"
+        else -> "${metres.roundToInt()} meters"
     }
 
     fun minutes(seconds: Int): String? = when {

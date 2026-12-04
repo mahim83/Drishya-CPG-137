@@ -287,10 +287,13 @@ class AnnouncerPolicy(
     /** Natural hazard phrasing with distance: "Chair one meter ahead." */
     private fun describeHazard(h: HazardSnapshot): String {
         val label = h.label.replaceFirstChar { it.uppercase() }
+        // Rounded once, then worded: 1.3 m used to fall through to "%.0f meters" and come out
+        // as "Person 1 meters ahead" (field log, Dec 2026).
+        val metres = kotlin.math.round(h.distanceM).toInt()
         val distancePhrase = when {
             h.distanceM <= 0.8f -> "right in front of you"
-            h.distanceM <= 1.2f -> "one meter ahead"
-            else -> "%.0f meters ahead".format(h.distanceM)
+            metres <= 1 -> "one meter ahead"
+            else -> "$metres meters ahead"
         }
         return "$label $distancePhrase."
     }
