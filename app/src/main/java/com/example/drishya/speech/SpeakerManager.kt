@@ -389,7 +389,7 @@ class SpeakerManager(context: Context) : TextToSpeech.OnInitListener {
         // without this the user sees instructions on screen and hears nothing.
         DrishyaState.onAppAudioStarting?.invoke()
         acquireFocus()
-        // Read text can come back in Hindi (Cloud Vision is given a Devanagari hint), and an
+        // Read text can come back in Hindi (OnDeviceOcr runs a Devanagari model), and an
         // English voice handed Devanagari either spells it out or says nothing at all. Pick
         // the voice from the SCRIPT rather than assuming the app's language.
         // The retry of a failed utterance always uses the English voice (see textForVoice).

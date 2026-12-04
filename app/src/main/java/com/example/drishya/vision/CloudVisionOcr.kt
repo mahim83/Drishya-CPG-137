@@ -32,8 +32,11 @@ class CloudVisionOcr {
 
     private val TAG = "CloudVisionOcr"
 
-    /** Same Google key the Routes/Places clients use (restrictable — see GoogleApiHeaders). */
-    private val apiKey: String get() = BuildConfig.MAPS_API_KEY
+    /**
+     * `vision.api.key` from local.properties when set, otherwise the same Google key the
+     * Routes/Places clients use (restrictable — see GoogleApiHeaders).
+     */
+    private val apiKey: String get() = BuildConfig.VISION_API_KEY
 
     val isAvailable: Boolean get() = apiKey.isNotBlank()
 

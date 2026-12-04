@@ -39,6 +39,11 @@ android {
 
         buildConfigField("String", "MAPS_API_KEY", "\"$mapsApiKey\"")
 
+        // Cloud Vision ("read this") uses its own key when one is set, otherwise the Maps
+        // key — whichever Google Cloud key has the Cloud Vision API enabled.
+        val visionApiKey = localProperties.getProperty("vision.api.key")?.takeIf { it.isNotBlank() } ?: mapsApiKey
+        buildConfigField("String", "VISION_API_KEY", "\"$visionApiKey\"")
+
         // Same key surfaced as a manifest placeholder for any Google Maps SDK component
         // added later (the SDK reads it from a meta-data tag, not BuildConfig).
         manifestPlaceholders["mapsApiKey"] = mapsApiKey
@@ -140,6 +145,8 @@ dependencies {
   implementation(libs.play.services.auth)
   implementation(libs.mlkit.objectdetection)
   implementation(libs.mlkit.text.recognition)
+  // Hindi signage for "read this" (bundled on-device model; also reads Latin script)
+  implementation(libs.mlkit.text.recognition.devanagari)
   implementation(libs.mlkit.face.detection)
   implementation(libs.tensorflow.lite)
 

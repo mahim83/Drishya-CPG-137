@@ -77,8 +77,10 @@ class NavigationForegroundService : LifecycleService() {
     private lateinit var worldModel: WorldModel
     private lateinit var announcerPolicy: AnnouncerPolicy
 
-    /** Cloud OCR for on-demand "read this" requests (see handleReadText). */
+    /** Google Cloud Vision reads "read this" first while online (see readFrame). */
     private val cloudVisionOcr = com.example.drishya.vision.CloudVisionOcr()
+    /** On-device OCR: the offline fallback for "read this" — no network call. */
+    private val onDeviceOcr = com.example.drishya.vision.OnDeviceOcr()
     private val sceneDescriber = com.example.drishya.vision.SceneDescriber()
     private val assistantClient = com.example.drishya.assistant.AssistantClient()
     /** The last few questions and answers, so a follow-up makes sense. */
@@ -162,11 +164,15 @@ class NavigationForegroundService : LifecycleService() {
     private fun hasUsableFix(): Boolean =
         DrishyaState.currentLatitude != 0.0 || DrishyaState.currentLongitude != 0.0
 
-    /** True between asking Cloud Vision to read and its answer arriving. */
+    /** True between starting a "read this" and its answer arriving. */
     @Volatile
     private var readTextInFlight = false
 
-    /** Below this, Vision is guessing, and the reply says so rather than sounding certain. */
+    /**
+     * Below this mean word confidence the OCR is guessing, and the reply says so rather than
+     * sounding certain. (Set for Cloud Vision's scale; ML Kit's is also 0–1, but this has
+     * not been re-checked against real on-device reads.)
+     */
     private val LOW_OCR_CONFIDENCE = 0.6f
 
     /** How long a read may take before the user is told it is still working. */
@@ -1028,8 +1034,8 @@ class NavigationForegroundService : LifecycleService() {
             return
         }
 
-        // "Read this" goes to Cloud Vision, which needs a network round trip and so speaks
-        // its own answer when it lands rather than blocking the command handler.
+        // "Read this" waits for a fresh camera frame and a Cloud Vision (or on-device) read, so
+        // it speaks its own answer when that lands rather than blocking the command handler.
         if (classifiedToken == "READ_TEXT") {
             handleReadText()
             return
@@ -1703,11 +1709,11 @@ class NavigationForegroundService : LifecycleService() {
     }
 
     /**
-     * Reads whatever the camera is pointed at, using Cloud Vision for accuracy.
+     * Reads whatever the camera is pointed at: Google Cloud Vision first while online, on-device
+     * OCR (English and Hindi, see OnDeviceOcr) when Vision can't answer — see readFrame.
      *
-     * Falls back to the on-device result whenever the cloud read is unavailable or comes
-     * back empty — offline, no key, bad signal. The user still gets an answer; it is just
-     * the one the phone could manage alone, which is what they had before.
+     * Falls back to the last text the continuous OCR lane saw when no fresh frame arrives
+     * or the frame has nothing legible.
      */
     private fun handleReadText() {
         // ── Start the camera rather than refusing ──
@@ -1727,7 +1733,7 @@ class NavigationForegroundService : LifecycleService() {
         readTextInFlight = true
         answer("Reading text.", SpeechPriority.DIRECT_ANSWER)
 
-        // A network round trip can take several seconds, and silence is indistinguishable
+        // A Cloud Vision round trip can take longer than this, and silence is indistinguishable
         // from the app having ignored the request when there is no screen to glance at.
         // One reassurance, only if it is actually taking a while.
         lifecycleScope.launch {
@@ -1936,63 +1942,86 @@ class NavigationForegroundService : LifecycleService() {
         return frame
     }
 
-    /** Runs cloud OCR on [frame], falling back to the most recent on-device reading. */
+    /**
+     * Reads [frame] with Google Cloud Vision first (DOCUMENT_TEXT_DETECTION, English + Hindi
+     * hints): better than the on-device model on angled, low-contrast and stylised text.
+     * Whenever Vision can't answer — offline, no key, HTTP error, timeout, or no text found —
+     * it runs on-device OCR (ML Kit) instead, and failing that uses the most recent text the
+     * continuous OCR lane saw. The user always hears something.
+     */
     private suspend fun readFrame(frame: android.graphics.Bitmap?) {
-        // ── AI reading first ──
-        // Raw OCR reads every fragment, misreads included ("Amu. GOLD. MILICY MILK …
-        // aresz. Sout So" — field log). The AI reads the photo the way a sighted helper
-        // would: what matters, in order. Raw OCR stays as the offline fallback below.
-        if (frame != null) {
-            val ai = try {
-                sceneDescriber.describe(frame, com.example.drishya.vision.SceneDescriber.Mode.READ)
-            } catch (e: Exception) {
-                Log.w("NavService", "AI reading threw: ${e.message}")
-                null
+        if (frame != null && cloudVisionOcr.isAvailable) {
+            if (!Network.isOnline(this)) {
+                VoiceLog.record(VoiceLog.Stage.API, "offline; skipping Cloud Vision, using on-device OCR")
+            } else {
+                val startedAt = System.currentTimeMillis()
+                // Blocking HTTP call: off the main thread. CloudVisionOcr does not recycle the
+                // frame, so it is still there for the on-device fallback below.
+                val cloud = withContext(Dispatchers.IO) {
+                    try {
+                        cloudVisionOcr.read(frame)
+                    } catch (e: Exception) {
+                        Log.w("NavService", "Cloud Vision threw: ${e.message}")
+                        null
+                    }
+                }
+                val tookMs = System.currentTimeMillis() - startedAt
+                if (cloud != null && !cloud.isEmpty) {
+                    if (!frame.isRecycled) frame.recycle()
+                    readTextInFlight = false
+                    speakerManager.cancelQueuedByKey("ocr_slow")
+                    VoiceLog.record(
+                        VoiceLog.Stage.API,
+                        "OCR via Cloud Vision in ${tookMs}ms (${cloud.locale}): ${cloud.wordCount} words, " +
+                            "confidence ${cloud.confidence}"
+                    )
+                    firebaseManager.addLog(
+                        type = "TEXT_READING",
+                        description = "Read via Cloud Vision: ${cloud.block.take(120)}"
+                    )
+                    answer(readTextReply(cloud.block, cloud.confidence), SpeechPriority.READING)
+                    goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
+                    return
+                }
+                VoiceLog.record(
+                    VoiceLog.Stage.API,
+                    "Cloud Vision gave no text after ${tookMs}ms (failed or nothing legible); using on-device OCR"
+                )
             }
-            if (ai is com.example.drishya.vision.SceneDescriber.Result.Success) {
-                if (!frame.isRecycled) frame.recycle()
-                readTextInFlight = false
-                speakerManager.cancelQueuedByKey("ocr_slow")
-                VoiceLog.record(VoiceLog.Stage.API, "OCR via AI reading")
-                firebaseManager.addLog(type = "TEXT_READING", description = "Read via AI: ${ai.description.take(120)}")
-                answer(ai.description, SpeechPriority.READING)
-                goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
-                return
-            }
-            VoiceLog.record(VoiceLog.Stage.API, "AI reading unavailable ($ai); using OCR")
         }
 
-        val cloud = if (frame != null && cloudVisionOcr.isAvailable) {
-            withContext(Dispatchers.IO) {
-                try {
-                    cloudVisionOcr.read(frame)
-                } finally {
-                    if (!frame.isRecycled) frame.recycle()
-                }
+        val ocr = if (frame != null) {
+            try {
+                onDeviceOcr.read(frame)
+            } catch (e: Exception) {
+                Log.w("NavService", "On-device OCR threw: ${e.message}")
+                null
+            } finally {
+                // Only now: ML Kit reads the bitmap until its task completes.
+                if (!frame.isRecycled) frame.recycle()
             }
-        } else {
-            if (frame != null && !frame.isRecycled) frame.recycle()
-            null
-        }
+        } else null
 
         readTextInFlight = false
         // Whatever "still reading" was queued is now stale news; it must not be spoken
         // after the answer it was apologising for.
         speakerManager.cancelQueuedByKey("ocr_slow")
 
-        // The on-device lane's text arrives over the shared vision bus, so it is available
+        // The continuous lane's text arrives over the shared vision bus, so it is available
         // whichever pipeline owns the camera.
-        val block = cloud?.block ?: lastSeenOcrText
+        val fresh = ocr?.takeIf { it.lines.isNotEmpty() }
+        val block = fresh?.block ?: lastSeenOcrText
+        val source = if (fresh != null) "fresh frame" else "last seen"
         VoiceLog.record(
             VoiceLog.Stage.API,
-            "OCR via ${if (cloud != null) "Cloud Vision" else "on-device"}: " +
-                "${cloud?.wordCount ?: 0} words, confidence ${cloud?.confidence}"
+            "OCR on-device ($source, ${fresh?.script}): ${fresh?.wordCount ?: 0} words, " +
+                "confidence ${fresh?.confidence}"
         )
         firebaseManager.addLog(
             type = "TEXT_READING",
-            description = "Read via ${if (cloud != null) "Cloud Vision" else "on-device"}: ${block.take(120)}"
+            description = "Read on-device ($source): ${block.take(120)}"
         )
-        answer(readTextReply(block, cloud?.confidence), SpeechPriority.READING)
+        answer(readTextReply(block, fresh?.confidence), SpeechPriority.READING)
         goTo(if (DrishyaState.isNavigating) ConversationState.NAVIGATING else ConversationState.IDLE)
     }
 
@@ -2001,7 +2030,7 @@ class NavigationForegroundService : LifecycleService() {
      *
      * Two things beyond the shaping SpokenText does. The reply says "I can read this",
      * because the user cannot see what the camera is pointed at and needs to know the words
-     * are coming from the world rather than from the app. And when Vision reports low
+     * are coming from the world rather than from the app. And when the OCR reports low
      * confidence it says so — presenting a shaky guess in the same voice as a certain one is
      * the failure mode that gets somebody walking through the wrong door.
      */
