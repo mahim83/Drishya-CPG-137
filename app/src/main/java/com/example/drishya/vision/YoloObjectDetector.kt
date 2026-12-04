@@ -555,28 +555,22 @@ class YoloObjectDetector(private val context: Context) {
             // (~3 cm), mouse (~4 cm), remote, scissors and cell phone are all detected
             // perfectly well but cannot be RANGED, and announcing a confident-sounding
             // distance that is off by metres is worse than saying nothing.
-            "laptop" to 0.25f,      // open screen
             "book" to 0.22f,        // upright on a shelf or desk
             "handbag" to 0.30f,     // the floor-clutter group, with backpack/suitcase
             "cup" to 0.12f,         // marginal height, but knocking one over matters
             "clock" to 0.30f,       // wall landmark
             "sink" to 0.90f,        // labs and practical rooms; rim height
 
-            // ── Flat desk peripherals: APPARENT extent, not physical thickness ──
+            // ── Deliberately NOT hazards: laptop, keyboard, mouse ──
             //
-            // Distance here is realHeight / (1.27 · boxHeightFraction), so the value must
-            // match what the bounding box actually spans in the image — and for something
-            // lying flat, seen from a standing or sitting angle, that is its DEPTH
-            // foreshortened, never its thickness. A keyboard is ~3 cm thick; feeding 0.03
-            // makes a keyboard filling 12% of frame height compute as 0.2 m, which the
-            // 0.3 m clamp then reports as "right in front of you" — a false collision
-            // warning for something sitting harmlessly on a desk.
-            //
-            // These figures put a keyboard/mouse at arm's length at roughly 0.9 m, which
-            // is about right. Distances for them stay coarser than for upright objects:
-            // the box height varies with viewing angle far more than a chair's does.
-            "keyboard" to 0.14f,
-            "mouse" to 0.07f
+            // They were, with "apparent extent" heights (laptop 0.25, keyboard 0.14, mouse
+            // 0.07 m). In use they produced only false alarms: with the phone held over a
+            // desk, each filled the frame, ranged as "right in front of you", and was spoken
+            // at SAFETY — "Mouse right in front of you" twice and "Laptop right in front of
+            // you" once in ten minutes (field log, Dec 2026), cutting into whatever else was
+            // being said. Desk objects sit on desks; nobody walks into a mouse. Leaving them
+            // out also means YOLO detections of them are skipped like any non-hazard class.
+            // The scene description ("what's in front of me") still names them.
         )
     }
 }
