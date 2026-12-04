@@ -37,3 +37,8 @@ node_modules/
 
 # --- Source backup archives ---
 *.zip
+
+# --- Reports and exported documents (kept local, not published) ---
+*.pdf
+*.docx
+*.doc
